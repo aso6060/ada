@@ -1,0 +1,1345 @@
+use crate::gfx::{inset, rect, rgba, Align, Gfx, Rect};
+use crate::Shared;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const T_POLL: usize = 1;
+const T_ANIM: usize = 2;
+const T_THUMB: usize = 3;
+pub const WM_APP_DOCKKEY: u32 = WM_APP + 50;
+pub const WM_APP_DOCKSAVE: u32 = WM_APP + 51;
+
+pub static ON: AtomicBool = AtomicBool::new(false);
+static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
+pub static PINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Opts {
+    pub pos: u8,
+    pub float: bool,
+    pub autohide: u8,
+    pub hide_taskbar: bool,
+    pub clock: bool,
+    pub alpha: f32,
+    pub dark: bool,
+    pub accent: [f32; 3],
+    pub slider: [f32; 3],
+    pub size: f32,
+    pub glass: [f32; 3],
+    pub ink: [f32; 3],
+}
+
+#[derive(Clone)]
+struct Item {
+    key: String,
+    path: String,
+    name: String,
+    wins: Vec<HWND>,
+    pinned: bool,
+    active: bool,
+    badge: u32,
+}
+
+struct Dock {
+    hwnd: HWND,
+    gfx: Gfx,
+    shared: Arc<Shared>,
+    o: Opts,
+    scale: f32,
+    items: Vec<Item>,
+    icons: HashMap<String, Option<ID2D1Bitmap>>,
+    mouse: Option<(f32, f32)>,
+    tracking: bool,
+    down: Option<(f32, f32, Option<usize>)>,
+    dragging: Option<usize>,
+    shown: f32,
+    want_shown: bool,
+    rect_px: RECT,
+    size: (f32, f32),
+    hits: Vec<(Rect, usize)>,
+    start_r: Rect,
+    clock_r: Rect,
+    thumb: Option<Thumb>,
+    hover_item: Option<usize>,
+    appbar: bool,
+    hv: HashMap<String, f32>,
+    bub_pos: f32,
+    bub_a: f32,
+    dirty: bool,
+    asleep: bool,
+}
+
+struct Thumb {
+    hwnd: HWND,
+    item: usize,
+    thumbs: Vec<(isize, HWND, RECT)>,
+}
+
+thread_local! {
+    static D: RefCell<Option<Dock>> = const { RefCell::new(None) };
+}
+
+fn mix_white(c: [f32; 3], t: f32) -> [f32; 3] {
+    [c[0] + (1.0 - c[0]) * t, c[1] + (1.0 - c[1]) * t, c[2] + (1.0 - c[2]) * t]
+}
+
+fn taskbars() -> Vec<HWND> {
+    let mut v = Vec::new();
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            v.push(h);
+        }
+        let mut prev = HWND::default();
+        while let Ok(h) = FindWindowExW(None, prev, w!("Shell_SecondaryTrayWnd"), None) {
+            if h.0.is_null() {
+                break;
+            }
+            v.push(h);
+            prev = h;
+        }
+    }
+    v
+}
+
+fn taskbar_state() -> u32 {
+    unsafe {
+        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
+        SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32
+    }
+}
+
+fn set_taskbar_state(st: u32) {
+    unsafe {
+        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, lParam: LPARAM(st as isize), ..Default::default() };
+        if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            abd.hWnd = h;
+        }
+        SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    }
+}
+
+pub fn hide_taskbar(saved: Option<u32>) -> u32 {
+    let st = saved.unwrap_or_else(taskbar_state);
+    set_taskbar_state(ABS_AUTOHIDE);
+    for h in taskbars() {
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+    st
+}
+
+pub fn restore_taskbar(saved: Option<u32>) {
+    if let Some(st) = saved {
+        set_taskbar_state(st);
+    }
+    for h in taskbars() {
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNA);
+        }
+    }
+}
+
+fn exe_path(pid: u32) -> Option<String> {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    static CACHE: std::sync::Mutex<Option<(Instant, HashMap<u32, Option<String>>)>> = std::sync::Mutex::new(None);
+    let mut g = CACHE.lock().unwrap();
+    let c = g.get_or_insert_with(|| (Instant::now(), HashMap::new()));
+    if c.0.elapsed() > Duration::from_secs(60) {
+        *c = (Instant::now(), HashMap::new());
+    }
+    c.1.entry(pid).or_insert_with(|| exe_path_raw(pid)).clone()
+}
+
+fn exe_path_raw(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+fn title(h: HWND) -> String {
+    let mut b = [0u16; 256];
+    let n = unsafe { GetWindowTextW(h, &mut b) } as usize;
+    String::from_utf16_lossy(&b[..n])
+}
+
+fn cloaked(h: HWND) -> bool {
+    let mut v = 0u32;
+    unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as _, 4).is_ok() && v != 0 }
+}
+
+fn app_windows(own: HWND) -> Vec<(HWND, String)> {
+    struct Ctx(Vec<(HWND, String)>, HWND);
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        let c = &mut *(lp.0 as *mut Ctx);
+        if h == c.1 || !IsWindowVisible(h).as_bool() || GetWindowTextLengthW(h) == 0 || cloaked(h) {
+            return TRUE;
+        }
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let owner = GetWindow(h, GW_OWNER).unwrap_or_default();
+        if ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
+            return TRUE;
+        }
+        if !owner.0.is_null() && ex & WS_EX_APPWINDOW.0 == 0 {
+            return TRUE;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            return TRUE;
+        }
+        if let Some(p) = exe_path(pid) {
+            let low = p.to_lowercase();
+            if low.ends_with("\\applicationframehost.exe") {
+                c.0.push((h, format!("uwp:{}", title(h))));
+            } else if !low.ends_with("\\textinputhost.exe") && !low.ends_with("\\shellexperiencehost.exe") {
+                c.0.push((h, p));
+            }
+        }
+        TRUE
+    }
+    let mut c = Ctx(Vec::new(), own);
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut c as *mut _ as isize));
+    }
+    c.0
+}
+
+fn display_name(path: &str) -> String {
+    if let Some(t) = path.strip_prefix("uwp:") {
+        return t.rsplit(" - ").next().unwrap_or(t).to_string();
+    }
+    let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    crate::audio::friendly(&stem)
+}
+
+pub fn exe_icon_px(path: &str, sz: i32) -> Option<Vec<u8>> {
+    unsafe {
+        let p: Vec<u16> = path.encode_utf16().collect();
+        let mut name = [0u16; 260];
+        let n = p.len().min(259);
+        name[..n].copy_from_slice(&p[..n]);
+        let mut ic = [HICON::default()];
+        if PrivateExtractIconsW(&name, 0, sz, sz, Some(&mut ic), None, 0) == 0 || ic[0].is_invalid() {
+            return None;
+        }
+        let px = icon_pixels(ic[0], sz);
+        let _ = DestroyIcon(ic[0]);
+        px
+    }
+}
+
+fn icon_pixels(icon: HICON, sz: i32) -> Option<Vec<u8>> {
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: sz, biHeight: -sz, biPlanes: 1, biBitCount: 32, ..Default::default() },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let old = SelectObject(dc, bmp);
+        let _ = DrawIconEx(dc, 0, 0, icon, sz, sz, 0, None, DI_NORMAL);
+        let px = std::slice::from_raw_parts(bits as *const u8, (sz * sz * 4) as usize).to_vec();
+        SelectObject(dc, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(dc);
+        let mut px = px;
+        if px.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+            for p in px.as_chunks_mut::<4>().0 {
+                if p[0] | p[1] | p[2] != 0 {
+                    p[3] = 255;
+                }
+            }
+        }
+        Some(px)
+    }
+}
+
+fn load_icon(gfx: &Gfx, it: &Item) -> Option<ID2D1Bitmap> {
+    let sz = 64;
+    unsafe {
+        let mut icon = HICON::default();
+        if !it.path.starts_with("uwp:") {
+            let mut ic = [HICON::default()];
+            let p: Vec<u16> = it.path.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut name = [0u16; 260];
+            let n = p.len().min(259);
+            name[..n].copy_from_slice(&p[..n]);
+            if PrivateExtractIconsW(&name, 0, sz, sz, Some(&mut ic), None, 0) > 0 && !ic[0].is_invalid() {
+                icon = ic[0];
+            }
+        }
+        let owned = !icon.is_invalid();
+        if icon.is_invalid() {
+            if let Some(w) = it.wins.first() {
+                let mut r = 0usize;
+                let _ = SendMessageTimeoutW(*w, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 50, Some(&mut r));
+                if r == 0 {
+                    r = GetClassLongPtrW(*w, GCLP_HICON);
+                }
+                icon = HICON(r as _);
+            }
+        }
+        if icon.is_invalid() {
+            return None;
+        }
+        let px = icon_pixels(icon, sz);
+        if owned {
+            let _ = DestroyIcon(icon);
+        }
+        px.and_then(|px| gfx.make_bitmap(sz as u32, sz as u32, &px))
+    }
+}
+
+fn activate(h: HWND) {
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        let fg = GetForegroundWindow();
+        let cur = GetCurrentThreadId();
+        let other = GetWindowThreadProcessId(fg, None);
+        let att = other != 0 && other != cur && AttachThreadInput(cur, other, true).as_bool();
+        let _ = SetForegroundWindow(h);
+        let _ = BringWindowToTop(h);
+        if att {
+            let _ = AttachThreadInput(cur, other, false);
+        }
+    }
+}
+
+fn launch(path: &str, args: Option<&str>) {
+    if path.starts_with("uwp:") {
+        return;
+    }
+    unsafe {
+        let a = args.map(HSTRING::from);
+        ShellExecuteW(None, w!("open"), &HSTRING::from(path), a.as_ref().map(|a| PCWSTR(a.as_ptr())).unwrap_or(PCWSTR::null()), None, SW_SHOWNORMAL);
+    }
+}
+
+fn post_main(msg: u32, wp: usize) {
+    unsafe {
+        let _ = PostMessageW(crate::main_hwnd(), msg, WPARAM(wp), LPARAM(0));
+    }
+}
+
+extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let r = D.with(|d| {
+        let Ok(mut d) = d.try_borrow_mut() else { return None };
+        d.as_mut().and_then(|x| x.handle(msg, wp, lp))
+    });
+    match r {
+        Some(v) => v,
+        None => unsafe {
+            match msg {
+                WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+                _ => DefWindowProcW(h, msg, wp, lp),
+            }
+        },
+    }
+}
+
+extern "system" fn thumb_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                let br = CreateSolidBrush(COLORREF(0x00221E1C));
+                FillRect(dc, &ps.rcPaint, br);
+                let _ = DeleteObject(br);
+                let _ = EndPaint(h, &ps);
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32);
+                D.with(|d| {
+                    if let Ok(mut d) = d.try_borrow_mut() {
+                        if let Some(dk) = d.as_mut() {
+                            let target = dk.thumb.as_ref().and_then(|t| t.thumbs.iter().find(|(_, _, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|t| t.1));
+                            dk.close_thumb();
+                            if let Some(w) = target {
+                                activate(w);
+                            }
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut tme);
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                let _ = SetTimer(HWND(DOCK_HWND.load(Ordering::Relaxed) as _), T_THUMB, 350, None);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(h, msg, wp, lp),
+        }
+    }
+}
+
+fn register_classes() -> HINSTANCE {
+    unsafe {
+        let hinst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(Into::into).unwrap_or_default();
+        let cur = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: w!("AdaDock"), hCursor: cur, ..Default::default() };
+        RegisterClassExW(&wc);
+        let wc2 = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(thumb_proc), hInstance: hinst, lpszClassName: w!("AdaDockThumb"), hCursor: cur, ..Default::default() };
+        RegisterClassExW(&wc2);
+        hinst
+    }
+}
+
+pub fn sync(shared: &Arc<Shared>, on: bool, o: Opts, pins: Vec<String>) {
+    *PINS.lock().unwrap() = pins;
+    ON.store(on, Ordering::Release);
+    crate::dockpop::sync(shared, on, o);
+    D.with(|d| {
+        let mut d = d.borrow_mut();
+        if !on {
+            if let Some(dk) = d.take() {
+                dk.destroy();
+            }
+            return;
+        }
+        if let Some(dk) = d.as_mut() {
+            let changed = dk.o != o;
+            dk.o = o;
+            if changed {
+                dk.layout();
+            }
+            dk.refresh();
+            return;
+        }
+        let hinst = register_classes();
+        let h = unsafe {
+            CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, w!("AdaDock"), w!("Ada Dock"), WS_POPUP, 0, 0, 100, 60, None, None, hinst, None)
+        };
+        let Ok(h) = h else { return };
+        DOCK_HWND.store(h.0 as isize, Ordering::Relaxed);
+        let Ok(mut gfx) = Gfx::new(h, 100, 60, 96.0) else { return };
+        gfx.sync = 0;
+        let mut dk = Dock {
+            hwnd: h,
+            gfx,
+            shared: shared.clone(),
+            o,
+            scale: 1.0,
+            items: Vec::new(),
+            icons: HashMap::new(),
+            mouse: None,
+            tracking: false,
+            down: None,
+            dragging: None,
+            shown: 1.0,
+            want_shown: true,
+            rect_px: RECT::default(),
+            size: (100.0, 60.0),
+            hits: Vec::new(),
+            start_r: Rect::default(),
+            clock_r: Rect::default(),
+            thumb: None,
+            hover_item: None,
+            appbar: false,
+            hv: HashMap::new(),
+            bub_pos: 0.0,
+            bub_a: 0.0,
+            dirty: true,
+            asleep: false,
+        };
+        crate::dnd::register(h);
+        dk.layout();
+        dk.refresh();
+        unsafe {
+            let _ = SetTimer(h, T_POLL, 700, None);
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+        *d = Some(dk);
+    });
+}
+
+pub fn anim_tick(dt: f32) -> bool {
+    D.with(|d| {
+        let Ok(mut d) = d.try_borrow_mut() else { return true };
+        match d.as_mut() {
+            Some(dk) => dk.step(dt),
+            None => false,
+        }
+    })
+}
+
+pub fn shutdown() {
+    D.with(|d| {
+        if let Some(dk) = d.borrow_mut().take() {
+            dk.destroy();
+        }
+    });
+}
+
+pub fn hotkey(i: usize) {
+    D.with(|d| {
+        if let Ok(mut d) = d.try_borrow_mut() {
+            if let Some(dk) = d.as_mut() {
+                dk.click_item(i);
+            }
+        }
+    });
+}
+
+impl Dock {
+    fn destroy(mut self) {
+        self.close_thumb();
+        self.appbar_remove();
+        crate::dnd::unregister(self.hwnd);
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+        DOCK_HWND.store(0, Ordering::Relaxed);
+    }
+
+    fn step(&mut self, dt: f32) -> bool {
+        let mut moving = false;
+        let target = if self.want_shown { 1.0 } else { 0.0 };
+        if self.shown != target {
+            let k = 1.0 - (-dt * 24.0).exp();
+            let nv = self.shown + (target - self.shown) * k;
+            self.shown = if (nv - target).abs() < 0.004 { target } else { nv };
+            self.place();
+            moving |= self.shown != target;
+        }
+        let hover = self.mouse.and_then(|m| {
+            if crate::gfx::contains(self.start_r, m) {
+                Some(("__start".to_string(), self.start_r))
+            } else {
+                self.hits.iter().find(|(r, _)| crate::gfx::contains(*r, m)).and_then(|(r, i)| self.items.get(*i).map(|it| (it.key.clone(), *r)))
+            }
+        });
+        let hover = if self.dragging.is_some() { None } else { hover };
+        let mut changed = std::mem::take(&mut self.dirty);
+        let axis = |r: Rect| if self.o.pos >= 2 { r.top } else { r.left };
+        let fast = 1.0 - (-dt * 34.0).exp();
+        let fade = 1.0 - (-dt * 26.0).exp();
+        match &hover {
+            Some((_, r)) => {
+                let t = axis(*r);
+                if self.bub_a < 0.02 {
+                    self.bub_pos = t;
+                }
+                let np = self.bub_pos + (t - self.bub_pos) * fast;
+                let np = if (np - t).abs() < 0.3 { t } else { np };
+                let na = self.bub_a + (1.0 - self.bub_a) * fade;
+                let na = if na > 0.99 { 1.0 } else { na };
+                if np != self.bub_pos || na != self.bub_a {
+                    changed = true;
+                    moving |= np != t || na != 1.0;
+                }
+                self.bub_pos = np;
+                self.bub_a = na;
+            }
+            None => {
+                if self.bub_a > 0.0 {
+                    let na = self.bub_a * (1.0 - fade);
+                    self.bub_a = if na < 0.02 { 0.0 } else { na };
+                    changed = true;
+                    moving |= self.bub_a > 0.0;
+                }
+            }
+        }
+        let hover_key = hover.map(|h| h.0);
+        let k = 1.0 - (-dt * 30.0).exp();
+        let mut keys: Vec<String> = self.hv.keys().cloned().collect();
+        if let Some(h) = &hover_key {
+            if !keys.contains(h) {
+                keys.push(h.clone());
+            }
+        }
+        for key in keys {
+            let t = if hover_key.as_deref() == Some(key.as_str()) { 1.0 } else { 0.0 };
+            let v = self.hv.get(&key).copied().unwrap_or(0.0);
+            if v == t {
+                continue;
+            }
+            let nv = v + (t - v) * k;
+            let nv = if (nv - t).abs() < 0.02 { t } else { nv };
+            changed = true;
+            if nv == 0.0 {
+                self.hv.remove(&key);
+            } else {
+                self.hv.insert(key, nv);
+            }
+            moving |= nv != t;
+        }
+        if changed && !self.asleep {
+            self.draw();
+        }
+        moving
+    }
+
+    fn vertical(&self) -> bool {
+        self.o.pos >= 2
+    }
+
+    fn refresh(&mut self) {
+        let pins = PINS.lock().unwrap().clone();
+        let wins = app_windows(self.hwnd);
+        let fg = unsafe { GetForegroundWindow() };
+        let mut items: Vec<Item> = pins
+            .iter()
+            .map(|p| Item { key: p.to_lowercase(), path: p.clone(), name: display_name(p), wins: Vec::new(), pinned: true, active: false, badge: 0 })
+            .collect();
+        for (h, p) in wins {
+            let key = p.to_lowercase();
+            match items.iter_mut().find(|i| i.key == key) {
+                Some(i) => i.wins.push(h),
+                None => items.push(Item { key, name: display_name(&p), path: p, wins: vec![h], pinned: false, active: false, badge: 0 }),
+            }
+        }
+        let notes = self.shared.winnotif.lock().unwrap().list.clone();
+        let seen = *self.shared.winnotif_seen.lock().unwrap();
+        for it in items.iter_mut() {
+            it.active = it.wins.contains(&fg);
+            let stem = std::path::Path::new(&it.path).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if stem.len() >= 3 {
+                it.badge = notes.iter().filter(|n| n.time > seen && (n.aumid.to_lowercase().contains(&stem) || n.app.to_lowercase() == it.name.to_lowercase())).count() as u32;
+            }
+        }
+        let changed = items.len() != self.items.len()
+            || items.iter().zip(&self.items).any(|(a, b)| a.key != b.key || a.wins.len() != b.wins.len() || a.active != b.active || a.badge != b.badge || a.pinned != b.pinned);
+        self.items = items;
+        for it in self.items.clone() {
+            if !self.icons.contains_key(&it.key) {
+                let b = load_icon(&self.gfx, &it);
+                self.icons.insert(it.key.clone(), b);
+            }
+        }
+        if changed {
+            self.layout();
+        }
+        if changed && !self.asleep {
+            self.draw();
+        }
+    }
+
+    fn monitor(&self) -> (RECT, f32) {
+        unsafe {
+            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(mon, &mut mi);
+            let (mut dx, mut dy) = (96u32, 96u32);
+            let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(mon, windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            (mi.rcMonitor, dx.max(96) as f32 / 96.0)
+        }
+    }
+
+    const CELL: f32 = 50.0;
+    const THICK: f32 = 62.0;
+
+    fn layout(&mut self) {
+        let (mon, s) = self.monitor();
+        let s = s * self.o.size.clamp(0.5, 1.3);
+        self.scale = s;
+        let n = self.items.len() as f32;
+        let extra = Self::CELL + 10.0;
+        let len = (n * Self::CELL + extra + 16.0).max(200.0);
+        let gap = if self.o.float { 8.0 } else { 0.0 };
+        let (w, h) = if self.vertical() { (Self::THICK, len) } else { (len, Self::THICK) };
+        self.size = (w, h);
+        let (pw, ph) = ((w * s).ceil() as i32, (h * s).ceil() as i32);
+        let g = (gap * s) as i32;
+        let (mw, mh) = (mon.right - mon.left, mon.bottom - mon.top);
+        let (x, y) = match self.o.pos {
+            1 => (mon.left + (mw - pw) / 2, mon.top + g),
+            2 => (mon.left + g, mon.top + (mh - ph) / 2),
+            3 => (mon.right - pw - g, mon.top + (mh - ph) / 2),
+            _ => (mon.left + (mw - pw) / 2, mon.bottom - ph - g),
+        };
+        self.rect_px = RECT { left: x, top: y, right: x + pw, bottom: y + ph };
+        let _ = self.gfx.resize(pw as u32, ph as u32, 96.0 * s);
+        self.place();
+        if self.o.autohide == 0 {
+            self.appbar_set(mon);
+        } else {
+            self.appbar_remove();
+        }
+    }
+
+    fn place(&mut self) {
+        let r = self.rect_px;
+        let (pw, ph) = (r.right - r.left, r.bottom - r.top);
+        let keep = (3.0 * self.scale) as i32;
+        let k = 1.0 - self.shown;
+        crate::dockpop::DOCK_SHOWN.store(self.shown > 0.5, Ordering::Relaxed);
+        crate::dockpop::follow(self.shown);
+        let (dx, dy) = match self.o.pos {
+            1 => (0, -(((ph - keep) as f32) * k) as i32),
+            2 => (-(((pw - keep) as f32) * k) as i32, 0),
+            3 => ((((pw - keep) as f32) * k) as i32, 0),
+            _ => (0, (((ph - keep) as f32) * k) as i32),
+        };
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, r.left + dx, r.top + dy, pw, ph, SWP_NOACTIVATE);
+        }
+    }
+
+    fn appbar_set(&mut self, mon: RECT) {
+        unsafe {
+            let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, ..Default::default() };
+            if !self.appbar {
+                SHAppBarMessage(ABM_NEW, &mut abd);
+                self.appbar = true;
+            }
+            let t = ((Self::THICK + if self.o.float { 8.0 } else { 0.0 }) * self.scale) as i32;
+            abd.uEdge = match self.o.pos {
+                1 => ABE_TOP,
+                2 => ABE_LEFT,
+                3 => ABE_RIGHT,
+                _ => ABE_BOTTOM,
+            };
+            abd.rc = mon;
+            match self.o.pos {
+                1 => abd.rc.bottom = mon.top + t,
+                2 => abd.rc.right = mon.left + t,
+                3 => abd.rc.left = mon.right - t,
+                _ => abd.rc.top = mon.bottom - t,
+            }
+            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+        }
+    }
+
+    fn appbar_remove(&mut self) {
+        if self.appbar {
+            unsafe {
+                let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, ..Default::default() };
+                SHAppBarMessage(ABM_REMOVE, &mut abd);
+            }
+            self.appbar = false;
+        }
+    }
+
+    fn decide_shown(&mut self) {
+        let cur = unsafe {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            p
+        };
+        let r = self.rect_px;
+        let near = {
+            let m = (6.0 * self.scale) as i32;
+            match self.o.pos {
+                1 => cur.y <= r.top + m && cur.x >= r.left && cur.x <= r.right,
+                2 => cur.x <= r.left + m && cur.y >= r.top && cur.y <= r.bottom,
+                3 => cur.x >= r.right - m && cur.y >= r.top && cur.y <= r.bottom,
+                _ => cur.y >= r.bottom - m && cur.x >= r.left && cur.x <= r.right,
+            }
+        };
+        let tray = crate::dockpop::tray_rect();
+        let near = near
+            || tray.map(|t| {
+                let m = (6.0 * self.scale) as i32;
+                let in_x = cur.x >= t.left;
+                match self.o.pos {
+                    1 => in_x && cur.y <= t.top.min(r.top) + m,
+                    _ => in_x && cur.y >= t.bottom.max(r.bottom) - m,
+                }
+            })
+            .unwrap_or(false);
+        let in_tray = tray.map(|t| cur.x >= t.left && cur.x < t.right && cur.y >= t.top && cur.y < t.bottom).unwrap_or(false);
+        let inside = cur.x >= r.left && cur.x < r.right && cur.y >= r.top && cur.y < r.bottom;
+        let hide = match self.o.autohide {
+            0 => false,
+            2 => true,
+            _ => self.overlapped(),
+        };
+        let want = !hide || near || (self.shown > 0.5 && (inside || in_tray)) || crate::dockpop::pop_open() || self.thumb.is_some() || self.dragging.is_some();
+        if want != self.want_shown {
+            self.want_shown = want;
+            unsafe {
+                if want {
+                    let _ = KillTimer(self.hwnd, T_ANIM);
+                } else {
+                    let _ = SetTimer(self.hwnd, T_ANIM, 16, None);
+                }
+            }
+            crate::dockpop::request_anim();
+        }
+    }
+
+    fn overlapped(&self) -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() || fg == self.hwnd || !IsZoomed(fg).as_bool() {
+                return false;
+            }
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(fg, &mut wr);
+            let r = self.rect_px;
+            wr.left < r.right && wr.right > r.left && wr.top < r.bottom && wr.bottom > r.top
+        }
+    }
+
+    fn draw(&mut self) {
+        let (w, h) = self.size;
+        let o = self.o;
+        let vert = self.vertical();
+        let text = o.ink;
+        let bg = o.glass;
+        let mut hits = Vec::new();
+        let g = &mut self.gfx;
+        g.begin();
+        let body = if o.float {
+            inset(rect(0.0, 0.0, w, h), 2.0)
+        } else {
+            match o.pos {
+                1 => rect(2.0, -20.0, w - 4.0, h + 18.0),
+                2 => rect(-20.0, 2.0, w + 18.0, h - 4.0),
+                3 => rect(2.0, 2.0, w + 18.0, h - 4.0),
+                _ => rect(2.0, 2.0, w - 4.0, h + 18.0),
+            }
+        };
+        let rad = 22.0f32.min(((body.bottom - body.top).min(body.right - body.left)) / 2.0);
+        g.fill_rr(body, rad, rgba(bg, o.alpha));
+        g.fill_rr_grad(body, rad, rgba([1.0; 3], 0.10), rgba([1.0; 3], 0.02));
+        g.stroke_rr(inset(body, 0.5), rad, rgba([1.0; 3], 0.22), 1.0);
+        let cell = Self::CELL;
+        let mut pos = 10.0f32;
+        let slot = |p: f32| if vert { rect((w - cell) / 2.0, p, cell, cell) } else { rect(p, (h - cell) / 2.0, cell, cell) };
+        let sr = slot(pos);
+        let sh = self.hv.get("__start").copied().unwrap_or(0.0);
+        if self.bub_a > 0.0 {
+            let br = if vert { rect(sr.left, self.bub_pos, cell, cell) } else { rect(self.bub_pos, sr.top, cell, cell) };
+            g.fill_rr(inset(br, 3.0), 14.0, rgba(text, 0.11 * self.bub_a));
+        }
+        {
+            let (cx, cy) = ((sr.left + sr.right) / 2.0, (sr.top + sr.bottom) / 2.0);
+            let q = 8.5 + 1.0 * sh;
+            let gp = 1.6;
+            for (dx, dy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let x = if dx < 0.0 { cx - gp / 2.0 - q } else { cx + gp / 2.0 };
+                let y = if dy < 0.0 { cy - gp / 2.0 - q } else { cy + gp / 2.0 };
+                g.fill_rr_grad(rect(x, y, q, q), 2.0, rgba(mix_white(o.accent, 0.25), 1.0), rgba(o.accent, 1.0));
+            }
+        }
+        self.start_r = sr;
+        pos += cell + 8.0;
+        g.line(
+            if vert { 14.0 } else { pos - 4.0 },
+            if vert { pos - 4.0 } else { 14.0 },
+            if vert { w - 14.0 } else { pos - 4.0 },
+            if vert { pos - 4.0 } else { h - 14.0 },
+            rgba(text, 0.1),
+            1.0,
+        );
+        let drag_to = self.dragging.and(self.mouse).map(|m| ((if vert { m.1 } else { m.0 }) - pos) / cell);
+        for (i, it) in self.items.iter().enumerate() {
+            let r = slot(pos + i as f32 * cell);
+            let hv = self.hv.get(&it.key).copied().unwrap_or(0.0);
+            if self.dragging == Some(i) {
+                continue;
+            }
+            if it.active {
+                g.fill_rr(inset(r, 3.0), 14.0, rgba(text, 0.10));
+            }
+            let lift = 3.0 * hv;
+            let (lx, ly) = match o.pos {
+                1 => (0.0, lift),
+                2 => (lift, 0.0),
+                3 => (-lift, 0.0),
+                _ => (0.0, -lift),
+            };
+            let ir0 = inset(r, 9.0 - 2.5 * hv);
+            let ir = rect(ir0.left + lx, ir0.top + ly, ir0.right - ir0.left, ir0.bottom - ir0.top);
+            match self.icons.get(&it.key).and_then(|b| b.clone()) {
+                Some(b) => g.image_rr(&b, ir, 6.0),
+                None => {
+                    g.fill_rr(ir, 9.0, rgba(o.accent, 0.8));
+                    let l: String = it.name.chars().take(1).collect::<String>().to_uppercase();
+                    g.text(&l, ir, 15.0, 700, rgba([1.0; 3], 1.0), Align::Center);
+                }
+            }
+            if !it.wins.is_empty() {
+                let wdt = if it.active { 14.0 } else { 6.0 };
+                let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+                let ind = match o.pos {
+                    1 => rect(cx - wdt / 2.0, r.top + 1.0, wdt, 3.0),
+                    2 => rect(r.left + 1.0, cy - wdt / 2.0, 3.0, wdt),
+                    3 => rect(r.right - 4.0, cy - wdt / 2.0, 3.0, wdt),
+                    _ => rect(cx - wdt / 2.0, r.bottom - 4.0, wdt, 3.0),
+                };
+                g.fill_rr(ind, 1.5, rgba(if it.active { o.accent } else { text }, if it.active { 1.0 } else { 0.5 }));
+            }
+            if it.badge > 0 {
+                let (bx, by) = (r.right - 12.0, r.top + 10.0);
+                g.circle(bx, by, 7.5, rgba([0.92, 0.25, 0.3], 1.0));
+                g.text(&it.badge.min(9).to_string(), rect(bx - 7.0, by - 8.0, 14.0, 16.0), 9.5, 700, rgba([1.0; 3], 1.0), Align::Center);
+            }
+            hits.push((r, i));
+        }
+        if let (Some(di), Some(t)) = (self.dragging, drag_to) {
+            let t = t.clamp(0.0, self.items.len() as f32 - 1.0);
+            let r = slot(pos + t * cell);
+            g.fill_rr(inset(r, 3.0), 12.0, rgba(o.accent, 0.25));
+            if let Some(b) = self.icons.get(&self.items[di].key).and_then(|b| b.clone()) {
+                g.image_rr(&b, inset(r, 8.0), 6.0);
+            }
+        }
+        pos += self.items.len() as f32 * cell + 8.0;
+        if false {
+            let now = chrono::Local::now();
+            let cr = if vert { rect(4.0, pos, w - 8.0, 84.0) } else { rect(pos, 4.0, 88.0, h - 8.0) };
+            self.clock_r = cr;
+            let q = self.shared.quick.lock().unwrap().clone();
+            let bat = crate::platform::battery();
+            let mut st = String::new();
+            if q.wifi == Some(true) {
+                st.push('\u{E701}');
+            }
+            st.push(' ');
+            st.push('\u{E767}');
+            if let Some((p, ch)) = bat {
+                st.push_str(&format!("  {}{}", crate::i18n::tr(&format!("%{p}")), if ch { "⚡" } else { "" }));
+            }
+            let (tr, dr, sr2) = if vert {
+                (rect(cr.left, cr.top + 2.0, cr.right - cr.left, 20.0), rect(cr.left, cr.top + 22.0, cr.right - cr.left, 16.0), rect(cr.left, cr.top + 42.0, cr.right - cr.left, 18.0))
+            } else {
+                (rect(cr.left, cr.top + 6.0, 88.0, 20.0), rect(cr.left, cr.top + 26.0, 88.0, 14.0), rect(cr.left, cr.top + 40.0, 88.0, 14.0))
+            };
+            g.text(&now.format("%H:%M").to_string(), tr, 13.5, 650, rgba(text, 0.95), Align::Center);
+            g.text(&now.format("%d.%m.%Y").to_string(), dr, 9.5, 500, rgba(text, 0.55), Align::Center);
+            g.symbol(&st, sr2, 9.5, rgba(text, 0.55));
+        }
+        let _ = g.end();
+        self.hits = hits;
+    }
+
+    fn item_at(&self, p: (f32, f32)) -> Option<usize> {
+        self.hits.iter().find(|(r, _)| crate::gfx::contains(*r, p)).map(|(_, i)| *i)
+    }
+
+    fn click_item(&mut self, i: usize) {
+        let Some(it) = self.items.get(i).cloned() else { return };
+        if it.wins.is_empty() {
+            launch(&it.path, None);
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if let Some(pos) = it.wins.iter().position(|w| *w == fg) {
+            if it.wins.len() == 1 {
+                unsafe {
+                    let _ = ShowWindow(fg, SW_MINIMIZE);
+                }
+            } else {
+                activate(it.wins[(pos + 1) % it.wins.len()]);
+            }
+        } else {
+            activate(it.wins[0]);
+        }
+    }
+
+    fn save_pins(&self) {
+        *PINS.lock().unwrap() = self.items.iter().filter(|i| i.pinned).map(|i| i.path.clone()).collect();
+        post_main(WM_APP_DOCKSAVE, 0);
+    }
+
+    fn item_menu(&mut self, i: usize) {
+        let Some(it) = self.items.get(i).cloned() else { return };
+        unsafe {
+            let Ok(m) = CreatePopupMenu() else { return };
+            let add = |id: usize, s: &str, en: bool| {
+                let h = HSTRING::from(crate::i18n::trs(s));
+                let _ = AppendMenuW(m, if en { MF_STRING } else { MF_STRING | MF_GRAYED }, id, PCWSTR(h.as_ptr()));
+            };
+            add(1, &it.name, false);
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+            if !it.path.starts_with("uwp:") {
+                add(2, "Yeni pencere", true);
+                add(3, if it.pinned { "Dock'tan kaldır" } else { "Dock'a sabitle" }, true);
+                add(6, "Dosya konumunu aç", true);
+            }
+            if !it.wins.is_empty() {
+                add(4, if it.wins.len() > 1 { "Tüm pencereleri kapat" } else { "Pencereyi kapat" }, true);
+                add(5, "Görevi sonlandır", true);
+            }
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN, p.x, p.y, 0, self.hwnd, None);
+            let _ = DestroyMenu(m);
+            match cmd.0 {
+                2 => launch(&it.path, None),
+                3 => {
+                    if let Some(x) = self.items.get_mut(i) {
+                        x.pinned = !x.pinned;
+                    }
+                    self.save_pins();
+                    self.refresh();
+                }
+                4 => {
+                    for w in &it.wins {
+                        let _ = PostMessageW(*w, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                5 => {
+                    for w in &it.wins {
+                        let mut pid = 0u32;
+                        GetWindowThreadProcessId(*w, Some(&mut pid));
+                        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                            let _ = TerminateProcess(h, 1);
+                            let _ = CloseHandle(h);
+                        }
+                    }
+                }
+                6 => crate::platform::reveal(&it.path),
+                _ => {}
+            }
+        }
+    }
+
+    fn dock_menu(&mut self) {
+        unsafe {
+            let Ok(m) = CreatePopupMenu() else { return };
+            let add = |id: usize, s: &str| {
+                let h = HSTRING::from(crate::i18n::trs(s));
+                let _ = AppendMenuW(m, MF_STRING, id, PCWSTR(h.as_ptr()));
+            };
+            add(1, "Görev Yöneticisi");
+            add(2, "Dock ayarları");
+            add(3, "Windows görev çubuğunu geri getir");
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+            add(4, "Ada'yı yeniden başlat");
+            add(5, "Ada'dan çık");
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN, p.x, p.y, 0, self.hwnd, None);
+            let _ = DestroyMenu(m);
+            match cmd.0 {
+                1 => crate::platform::task_manager(),
+                2 => post_main(crate::WM_APP_OPENTAB, 1),
+                3 => post_main(crate::WM_APP_OPENTAB, 2),
+                4 => post_main(crate::WM_APP_OPENTAB, 3),
+                5 => post_main(crate::WM_APP_QUIT, 0),
+                _ => {}
+            }
+        }
+    }
+
+    fn open_thumb(&mut self, i: usize) {
+        if self.thumb.as_ref().map(|t| t.item) == Some(i) {
+            return;
+        }
+        self.close_thumb();
+        let Some(it) = self.items.get(i).cloned() else { return };
+        if it.wins.is_empty() {
+            return;
+        }
+        let wins: Vec<HWND> = it.wins.iter().take(4).copied().collect();
+        let s = self.scale;
+        let (tw, th) = ((220.0 * s) as i32, (150.0 * s) as i32);
+        let pad = (10.0 * s) as i32;
+        let head = (22.0 * s) as i32;
+        let w = wins.len() as i32 * (tw + pad) + pad;
+        let h = th + head + pad * 2;
+        let Some((cell, _)) = self.hits.iter().find(|(_, j)| *j == i).copied() else { return };
+        let r = self.rect_px;
+        let (cx, cy) = (r.left + ((cell.left + cell.right) / 2.0 * s) as i32, r.top + ((cell.top + cell.bottom) / 2.0 * s) as i32);
+        let (x, y) = match self.o.pos {
+            1 => (cx - w / 2, r.bottom + pad),
+            2 => (r.right + pad, cy - h / 2),
+            3 => (r.left - w - pad, cy - h / 2),
+            _ => (cx - w / 2, r.top - h - pad),
+        };
+        unsafe {
+            let hinst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(Into::into).unwrap_or_default();
+            let Ok(pop) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("AdaDockThumb"), w!(""), WS_POPUP, x, y, w, h, None, None, hinst, None) else { return };
+            let pref = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(pop, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as _, 4);
+            let dark = BOOL(1);
+            let _ = DwmSetWindowAttribute(pop, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
+            let mut thumbs = Vec::new();
+            for (k, src) in wins.iter().enumerate() {
+                let Ok(id) = DwmRegisterThumbnail(pop, *src) else { continue };
+                let sz = DwmQueryThumbnailSourceSize(id).unwrap_or_default();
+                let (sw, sh) = (sz.cx.max(1) as f32, sz.cy.max(1) as f32);
+                let k2 = (tw as f32 / sw).min(th as f32 / sh);
+                let (dw, dh) = ((sw * k2) as i32, (sh * k2) as i32);
+                let bx = pad + k as i32 * (tw + pad);
+                let dst = RECT { left: bx + (tw - dw) / 2, top: head + pad + (th - dh) / 2, right: bx + (tw - dw) / 2 + dw, bottom: head + pad + (th - dh) / 2 + dh };
+                let props = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+                    rcDestination: dst,
+                    opacity: 255,
+                    fVisible: TRUE,
+                    fSourceClientAreaOnly: FALSE,
+                    ..Default::default()
+                };
+                let _ = DwmUpdateThumbnailProperties(id, &props);
+                thumbs.push((id, *src, RECT { left: bx, top: 0, right: bx + tw, bottom: h }));
+            }
+            let _ = ShowWindow(pop, SW_SHOWNOACTIVATE);
+            let dc = GetDC(pop);
+            let _ = SetBkMode(dc, TRANSPARENT);
+            let _ = SetTextColor(dc, COLORREF(0x00F0F0F0));
+            let font = CreateFontW(-((12.0 * s) as i32), 0, 0, 0, 500, 0, 0, 0, 0, 0, 0, 0, 0, w!("Segoe UI"));
+            let old = SelectObject(dc, font);
+            let br = CreateSolidBrush(COLORREF(0x00221E1C));
+            let all = RECT { left: 0, top: 0, right: w, bottom: h };
+            FillRect(dc, &all, br);
+            let _ = DeleteObject(br);
+            for (k, src) in wins.iter().enumerate() {
+                let mut t: Vec<u16> = title(*src).encode_utf16().collect();
+                let bx = pad + k as i32 * (tw + pad);
+                let mut tr = RECT { left: bx, top: pad / 2, right: bx + tw, bottom: head + pad / 2 };
+                DrawTextW(dc, &mut t, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            }
+            SelectObject(dc, old);
+            let _ = DeleteObject(font);
+            ReleaseDC(pop, dc);
+            self.thumb = Some(Thumb { hwnd: pop, item: i, thumbs });
+        }
+    }
+
+    fn close_thumb(&mut self) {
+        if let Some(t) = self.thumb.take() {
+            unsafe {
+                for (id, _, _) in t.thumbs {
+                    let _ = DwmUnregisterThumbnail(id);
+                }
+                let _ = DestroyWindow(t.hwnd);
+            }
+        }
+    }
+
+    fn cursor_in_thumb(&self) -> bool {
+        let Some(t) = &self.thumb else { return false };
+        unsafe {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let mut r = RECT::default();
+            let _ = GetWindowRect(t.hwnd, &mut r);
+            p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+        }
+    }
+
+    fn pt(&self, lp: LPARAM) -> (f32, f32) {
+        ((lp.0 & 0xffff) as i16 as f32 / self.scale, ((lp.0 >> 16) & 0xffff) as i16 as f32 / self.scale)
+    }
+
+    fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_MOUSEACTIVATE => return Some(LRESULT(MA_NOACTIVATE as isize)),
+            WM_MOUSEMOVE => {
+                let p = self.pt(lp);
+                self.mouse = Some(p);
+                crate::dockpop::request_anim();
+                if !self.tracking {
+                    self.tracking = true;
+                    let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                }
+                if let Some((x, y, Some(i))) = self.down {
+                    if self.dragging.is_none() && ((p.0 - x).abs() + (p.1 - y).abs()) > 8.0 && self.items.get(i).map(|x| x.pinned).unwrap_or(false) {
+                        self.dragging = Some(i);
+                        self.close_thumb();
+                    }
+                }
+                let hi = self.item_at(p);
+                if hi != self.hover_item {
+                    self.hover_item = hi;
+                    unsafe {
+                        if self.thumb.is_some() {
+                            match hi {
+                                Some(i) if self.items.get(i).map(|x| !x.wins.is_empty()).unwrap_or(false) => self.open_thumb(i),
+                                _ => {
+                                    let _ = SetTimer(self.hwnd, T_THUMB, 350, None);
+                                }
+                            }
+                        } else if hi.is_some() && self.dragging.is_none() {
+                            let _ = SetTimer(self.hwnd, T_THUMB, 300, None);
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+            WM_MOUSELEAVE => {
+                self.tracking = false;
+                self.mouse = None;
+                self.hover_item = None;
+                self.down = None;
+                crate::dockpop::request_anim();
+                self.dragging = None;
+                unsafe {
+                    let _ = SetTimer(self.hwnd, T_THUMB, 350, None);
+                }
+                self.dirty = true;
+            }
+            WM_LBUTTONDOWN => {
+                let p = self.pt(lp);
+                self.down = Some((p.0, p.1, self.item_at(p)));
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            WM_LBUTTONUP => {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let p = self.pt(lp);
+                let down = self.down.take();
+                if let Some(di) = self.dragging.take() {
+                    let first = self.hits.first().map(|h| if self.vertical() { h.0.top } else { h.0.left }).unwrap_or(0.0);
+                    let at = (((if self.vertical() { p.1 } else { p.0 }) - first) / Self::CELL).floor().max(0.0) as usize;
+                    let pinned_n = self.items.iter().filter(|x| x.pinned).count();
+                    let to = at.min(pinned_n.saturating_sub(1));
+                    let it = self.items.remove(di);
+                    self.items.insert(to.min(self.items.len()), it);
+                    self.save_pins();
+                    self.refresh();
+                    return Some(LRESULT(0));
+                }
+                self.close_thumb();
+                if crate::gfx::contains(self.start_r, p) {
+                    let s = self.scale;
+                    let r = self.rect_px;
+                    let a = RECT {
+                        left: r.left + (self.start_r.left * s) as i32,
+                        top: r.top,
+                        right: r.left + (self.start_r.right * s) as i32,
+                        bottom: r.bottom,
+                    };
+                    crate::dockpop::toggle(crate::dockpop::Kind::Start, a);
+                } else if let (Some(i), Some((_, _, Some(j)))) = (self.item_at(p), down) {
+                    if i == j {
+                        crate::dockpop::hide();
+                        self.click_item(i);
+                    }
+                }
+                self.refresh();
+            }
+            WM_RBUTTONUP => {
+                let p = self.pt(lp);
+                self.close_thumb();
+                if crate::gfx::contains(self.start_r, p) {
+                    crate::quick2::keys(&[VK_LWIN, VIRTUAL_KEY(0x58)]);
+                } else if let Some(i) = self.item_at(p) {
+                    self.item_menu(i);
+                } else {
+                    self.dock_menu();
+                }
+            }
+            WM_TIMER => match wp.0 {
+                T_POLL => {
+                    let (mon, _) = self.monitor();
+                    let fs = crate::platform::fullscreen_app(self.hwnd, mon)
+                        && unsafe {
+                            let fg = GetForegroundWindow();
+                            let caption = (GetWindowLongW(fg, GWL_STYLE) as u32) & WS_CAPTION.0 == WS_CAPTION.0;
+                            !IsZoomed(fg).as_bool() || !caption
+                        };
+                    if fs != self.asleep {
+                        self.asleep = fs;
+                        crate::dockpop::set_asleep(fs);
+                        unsafe {
+                            let _ = ShowWindow(self.hwnd, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                        }
+                        if fs {
+                            self.close_thumb();
+                            crate::dockpop::hide();
+                        } else {
+                            self.dirty = true;
+                            crate::dockpop::request_anim();
+                        }
+                    }
+                    if self.asleep {
+                        return Some(LRESULT(0));
+                    }
+                    if self.o.hide_taskbar {
+                        for h in taskbars() {
+                            unsafe {
+                                if IsWindowVisible(h).as_bool() {
+                                    let _ = ShowWindow(h, SW_HIDE);
+                                }
+                            }
+                        }
+                    }
+                    self.decide_shown();
+                    self.refresh();
+                }
+                T_ANIM => {
+                if self.want_shown {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, T_ANIM);
+                    }
+                } else {
+                    self.decide_shown();
+                }
+            }
+            T_THUMB => {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, T_THUMB);
+                    }
+                    if self.cursor_in_thumb() {
+                        return Some(LRESULT(0));
+                    }
+                    match self.hover_item {
+                        Some(i) if self.dragging.is_none() && self.items.get(i).map(|x| !x.wins.is_empty()).unwrap_or(false) => self.open_thumb(i),
+                        _ => self.close_thumb(),
+                    }
+                }
+                _ => {}
+            },
+            crate::dnd::WM_APP_DROP => {
+                let (x, y) = crate::dnd::unpack(lp);
+                let files = std::mem::take(&mut *crate::dnd::DROPPED.lock().unwrap());
+                let p = ((x - self.rect_px.left) as f32 / self.scale, (y - self.rect_px.top) as f32 / self.scale);
+                if let Some(i) = self.item_at(p) {
+                    let args: Vec<String> = files.iter().map(|f| format!("\"{f}\"")).collect();
+                    let path = self.items[i].path.clone();
+                    launch(&path, Some(&args.join(" ")));
+                } else {
+                    let mut pins = PINS.lock().unwrap().clone();
+                    for f in files.iter().filter(|f| f.to_lowercase().ends_with(".exe") || f.to_lowercase().ends_with(".lnk")) {
+                        if !pins.iter().any(|p| p.eq_ignore_ascii_case(f)) {
+                            pins.push(f.clone());
+                        }
+                    }
+                    *PINS.lock().unwrap() = pins;
+                    post_main(WM_APP_DOCKSAVE, 0);
+                    self.refresh();
+                }
+            }
+            crate::dnd::WM_APP_DRAG => {}
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
+                self.layout();
+                self.draw();
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+}
