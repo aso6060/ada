@@ -21,6 +21,8 @@
 
 **Releases** bölümünden `ada.exe` dosyasını indir ve çalıştır. / Download `ada.exe` from **Releases** and run it.
 
+> **Windows uyarısı / Windows warning:** Ada imzalı olmadığı için ilk açılışta "Windows kişisel bilgisayarınızı korudu" uyarısı çıkabilir. **Ek bilgi › Yine de çalıştır** ile açabilirsin. / Ada is not code-signed, so Windows may show "Windows protected your PC" on first launch. Click **More info › Run anyway** to open it.
+
 Dili **Ayarlar › Genel › Dil** bölümünden değiştirebilirsin. / The app starts in Turkish; for English, open **Ayarlar › Genel › Dil › English**.
 
 ## Kaynaktan derleme / Build from source
