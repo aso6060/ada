@@ -179,7 +179,7 @@ impl Default for Config {
             wall_daily: false,
             wall_cat: 1,
             wall_day: String::new(),
-            update_repo: String::new(),
+            update_repo: "aso6060/ada".into(),
             auto_update: true,
             lang: 0,
         }
@@ -212,7 +212,11 @@ pub fn save_json<T: Serialize>(name: &str, v: &T) {
 
 impl Config {
     pub fn load() -> Self {
-        load_json("config.json")
+        let mut c: Self = load_json("config.json");
+        if c.update_repo.trim().is_empty() {
+            c.update_repo = "aso6060/ada".into();
+        }
+        c
     }
 
     pub fn save(&self) {
