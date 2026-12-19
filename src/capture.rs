@@ -93,7 +93,7 @@ pub fn recent(n: usize) -> Vec<String> {
         .filter(|e| e.path().extension().map(|x| x.eq_ignore_ascii_case("png")).unwrap_or(false))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path().to_string_lossy().to_string())))
         .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.sort_by_key(|a| std::cmp::Reverse(a.0));
     v.into_iter().take(n).map(|x| x.1).collect()
 }
 

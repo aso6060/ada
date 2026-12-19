@@ -55,6 +55,7 @@ pub enum Tab {
     Media,
     Agenda,
     Timer,
+    Water,
     Notes,
     Assist,
     Clip,
@@ -66,16 +67,18 @@ pub enum Tab {
     Notices,
     Screen,
     Walls,
+    Demo,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 17] = [
+    pub const ALL: [Tab; 19] = [
         Tab::Weather,
         Tab::Sport,
         Tab::Media,
         Tab::Agenda,
         Tab::Timer,
+        Tab::Water,
         Tab::Notes,
         Tab::Assist,
         Tab::Clip,
@@ -87,6 +90,7 @@ impl Tab {
         Tab::Notices,
         Tab::Screen,
         Tab::Walls,
+        Tab::Demo,
         Tab::Settings,
     ];
 
@@ -97,6 +101,7 @@ impl Tab {
             Tab::Media => "medya",
             Tab::Agenda => "ajanda",
             Tab::Timer => "sayac",
+            Tab::Water => "su",
             Tab::Notes => "defter",
             Tab::Assist => "asistan",
             Tab::Clip => "kopyalar",
@@ -108,6 +113,7 @@ impl Tab {
             Tab::Notices => "bildirimler",
             Tab::Screen => "ekransuresi",
             Tab::Walls => "duvar",
+            Tab::Demo => "deneme",
             Tab::Settings => "ayarlar",
         }
     }
@@ -119,6 +125,7 @@ impl Tab {
             Tab::Media => "Medya",
             Tab::Agenda => "Ajanda",
             Tab::Timer => "Sayaç",
+            Tab::Water => "Su",
             Tab::Notes => "Defter",
             Tab::Assist => "Asistan",
             Tab::Clip => "Kopyalar",
@@ -130,6 +137,7 @@ impl Tab {
             Tab::Notices => "Bildirimler",
             Tab::Screen => "Ekran süresi",
             Tab::Walls => "Duvar kağıdı",
+            Tab::Demo => "Deneme",
             Tab::Settings => "Ayarlar",
         }
     }
@@ -141,6 +149,7 @@ impl Tab {
             Tab::Media => "Çalan müzik ya da video",
             Tab::Agenda => "Yapılacaklar ve hatırlatıcılar",
             Tab::Timer => "Zamanlayıcı ve kronometre",
+            Tab::Water => "Su içme hatırlatıcısı ve takip",
             Tab::Notes => "Hızlı notlar",
             Tab::Assist => "Yapay zekâ asistanları",
             Tab::Clip => "Son kopyaladıkların",
@@ -152,6 +161,7 @@ impl Tab {
             Tab::Notices => "Windows bildirimleri",
             Tab::Screen => "Uygulama başına kullanım süresi",
             Tab::Walls => "Kategorili duvar kağıtları",
+            Tab::Demo => "Animasyon ve bildirim testleri",
             Tab::Settings => "Ada'yı kişiselleştir",
         }
     }
@@ -163,6 +173,7 @@ impl Tab {
             Tab::Media => '\u{E7F6}',
             Tab::Agenda => '\u{EC92}',
             Tab::Timer => '\u{E916}',
+            Tab::Water => '\x01',
             Tab::Notes => '\u{E70F}',
             Tab::Assist => '\u{EA80}',
             Tab::Clip => '\u{E16D}',
@@ -174,6 +185,7 @@ impl Tab {
             Tab::Notices => '\u{EA8F}',
             Tab::Screen => '\u{E823}',
             Tab::Walls => '\u{EB9F}',
+            Tab::Demo => '\u{E90F}',
             Tab::Settings => '\u{E115}',
         }
     }
@@ -185,6 +197,7 @@ impl Tab {
             Tab::Media => (0xFF7AB8, 0xE0337E),
             Tab::Agenda => (0x6AAEFF, 0x2D62EA),
             Tab::Timer => (0xFFB547, 0xF07A12),
+            Tab::Water => (0x4CC9FF, 0x0A86CC),
             Tab::Notes => (0xF9D44A, 0xD49A0A),
             Tab::Assist => (0xB79BFF, 0x7445F0),
             Tab::Clip => (0x3FE0C8, 0x0F9488),
@@ -196,6 +209,7 @@ impl Tab {
             Tab::Notices => (0xFF8296, 0xD8325A),
             Tab::Screen => (0x6AE0B8, 0x16A37A),
             Tab::Walls => (0x7FB2FF, 0x5B5CE8),
+            Tab::Demo => (0xFF9E7A, 0xE5304F),
             Tab::Settings => (0xA8AEBB, 0x5A606E),
         }
     }
@@ -217,11 +231,12 @@ pub enum PillMode {
     Peek,
     Tucked,
     Flash,
+    Water,
+    LowBat,
     Charging,
     Recording,
     Job,
     Meeting,
-    Fps,
 }
 
 struct Drag {
@@ -257,7 +272,7 @@ pub struct App {
     pub edits: HashMap<u32, TextBuf>,
     pub scrolls: HashMap<u32, (f32, f32)>,
     drag: Option<Drag>,
-    pub art: Option<(u64, ID2D1Bitmap)>,
+    pub art: Option<(u64, ID2D1Bitmap, u32, u32)>,
     pub vol: Option<(f32, bool, Instant)>,
     pub island: Rect,
     region: (i32, i32, i32, i32, i32),
@@ -287,9 +302,12 @@ pub struct App {
     pub notices: Notices,
     pub health: Health,
     pub water_last: Instant,
+    pub water_alert: Option<Instant>,
+    pub water_fill: f32,
     pub active_since: Instant,
     break_last: Instant,
-    pub cd: Countdown,
+    pub cds: Vec<Countdown>,
+    pub cd_idx: usize,
     pub sw: Stopwatch,
     pub timer_mode: u8,
     pub clips: ClipStore,
@@ -298,6 +316,10 @@ pub struct App {
     pub sport_pick: bool,
     pub show_lyrics: bool,
     pub weather_edit: bool,
+    pub weather_day: usize,
+    pub weather_hour: Option<usize>,
+    pub weather_more: bool,
+    pub pill_weather_r: Rect,
     pub shots: Vec<String>,
     pub img_cache: HashMap<String, Option<(ID2D1Bitmap, u32, u32)>>,
     pub pending_bright: Option<f32>,
@@ -311,6 +333,8 @@ pub struct App {
     pub search_results: Vec<crate::search::Entry>,
     pub search_q: String,
     battery_warned: bool,
+    bt_warned: Vec<String>,
+    pub lowbat: Option<(String, u8, bool, Instant)>,
     alerted: Vec<String>,
     pub art_color: Option<(u64, [f32; 3])>,
     pub flash: Option<(String, char, Instant)>,
@@ -334,8 +358,6 @@ pub struct App {
     pub cal_notified: Vec<String>,
     pub peek_action: Option<String>,
     pub notch_on: bool,
-    pub game_fs: bool,
-    pub fps_val: Option<f32>,
     pub hidden_app: bool,
     pub web_req: Option<(String, String, Rect)>,
     pub web_timer: bool,
@@ -431,9 +453,12 @@ impl App {
             notices: Notices::load(),
             health: Health::load(),
             water_last: Instant::now(),
+            water_alert: None,
+            water_fill: 0.0,
             active_since: Instant::now(),
             break_last: Instant::now(),
-            cd: Countdown::default(),
+            cds: vec![Countdown::with_secs(1, 25.0 * 60.0)],
+            cd_idx: 0,
             sw: Stopwatch::default(),
             timer_mode: 0,
             clips: ClipStore::load(),
@@ -442,6 +467,10 @@ impl App {
             sport_pick: false,
             show_lyrics: false,
             weather_edit: false,
+            weather_day: 0,
+            weather_hour: None,
+            weather_more: false,
+            pill_weather_r: Rect::default(),
             shots: Vec::new(),
             img_cache: HashMap::new(),
             pending_bright: None,
@@ -455,6 +484,8 @@ impl App {
             search_results: Vec::new(),
             search_q: String::new(),
             battery_warned: false,
+            bt_warned: Vec::new(),
+            lowbat: None,
             alerted: Vec::new(),
             art_color: None,
             flash: None,
@@ -478,8 +509,6 @@ impl App {
             cal_notified: Vec::new(),
             peek_action: None,
             notch_on: false,
-            game_fs: false,
-            fps_val: None,
             hidden_app: false,
             web_req: None,
             web_timer: false,
@@ -501,8 +530,6 @@ impl App {
             idle_empty: false,
             over_max: false,
         };
-        app.cd.total = 25.0 * 60.0;
-        app.cd.left = app.cd.total;
         app.note_sel = app.notes.list.first().map(|n| n.id);
         if let Some(n) = app.notes.list.first() {
             let t = n.text.clone();
@@ -662,7 +689,7 @@ impl App {
     }
 
     pub fn needs_frame(&self) -> bool {
-        self.dirty || self.continuous || self.animating()
+        !self.is_hidden() && (self.dirty || self.continuous || self.animating())
     }
 
     pub fn ambient_only(&self) -> bool {
@@ -703,7 +730,7 @@ impl App {
         self.anchor.1 = self.anchor.1.clamp(mon.top, mon.bottom - (40.0 * self.scale) as i32);
         let x = (self.anchor.0 - pw / 2).clamp(mon.left, (mon.right - pw).max(mon.left));
         let near_top = self.anchor.1 - mon.top <= (TOP_GAP * 1.6 * self.scale) as i32;
-        let y = if self.cfg.notch && near_top { mon.top } else { self.anchor.1.clamp(mon.top, (mon.bottom - ph).max(mon.top)) };
+        let y = if near_top { mon.top } else { self.anchor.1.clamp(mon.top, (mon.bottom - ph).max(mon.top)) };
         let size_changed = self.gfx.px_w as i32 != pw || self.gfx.px_h as i32 != ph || (self.gfx.dpi - 96.0 * self.scale).abs() > 0.01;
         if (x, y) != self.win || size_changed {
             self.win = (x, y);
@@ -916,6 +943,42 @@ impl App {
             .cloned()
     }
 
+    pub fn active_timer(&self) -> Option<&Countdown> {
+        if let Some(d) = self.cds.iter().find(|c| c.done_at.is_some()) {
+            return Some(d);
+        }
+        self.cds
+            .iter()
+            .filter(|c| c.running())
+            .min_by(|a, b| a.remaining().total_cmp(&b.remaining()))
+    }
+
+    pub fn running_timers_count(&self) -> usize {
+        self.cds
+            .iter()
+            .filter(|c| c.running() || c.done_at.map(|d| d.elapsed().as_secs() < 6).unwrap_or(false))
+            .count()
+    }
+
+    pub fn add_timer(&mut self) {
+        if self.cds.len() >= 5 {
+            return;
+        }
+        let id = (1u32..=99).find(|n| !self.cds.iter().any(|c| c.id == *n)).unwrap_or(1);
+        self.cds.push(Countdown::with_secs(id, 5.0 * 60.0));
+        self.cd_idx = self.cds.len() - 1;
+    }
+
+    pub fn remove_timer(&mut self, i: usize) {
+        if self.cds.len() <= 1 || i >= self.cds.len() {
+            return;
+        }
+        self.cds.remove(i);
+        if self.cd_idx >= self.cds.len() {
+            self.cd_idx = self.cds.len() - 1;
+        }
+    }
+
     pub fn activities(&self) -> Vec<PillMode> {
         let mut v = Vec::new();
         if self.recorder.is_some() {
@@ -924,7 +987,7 @@ impl App {
         if self.cfg.show_jobs && !self.shared.jobs.lock().unwrap().is_empty() {
             v.push(PillMode::Job);
         }
-        if self.cd.running() || self.cd.done_at.map(|d| d.elapsed().as_secs() < 6).unwrap_or(false) || self.sw.start.is_some() {
+        if self.running_timers_count() > 0 || self.sw.start.is_some() {
             v.push(PillMode::Timer);
         }
         if self.meeting_now().is_some() {
@@ -987,13 +1050,19 @@ impl App {
             return (120.0, 7.0);
         }
         let peek_on = self.peek.as_ref().map(|p| p.1.elapsed().as_millis() < 4500).unwrap_or(false);
+        let water_on = self.water_alert.map(|t| t.elapsed().as_millis() < crate::water::WATER_ALERT_MS).unwrap_or(false);
+        let lowbat_on = self.lowbat.as_ref().map(|b| b.3.elapsed().as_millis() < crate::water::LOWBAT_MS).unwrap_or(false);
         let flash_on = self.flash.as_ref().map(|f| f.2.elapsed().as_millis() < 1600).unwrap_or(false);
         let vol_t = self.vol.map(|v| v.2).filter(|t| t.elapsed().as_millis() < 1500);
         let br_t = self.bright_osd.map(|b| b.1).filter(|t| t.elapsed().as_millis() < 1500);
         let charging = self.charging.map(|t| t.elapsed().as_millis() < 3400).unwrap_or(false);
         let acts = self.activities();
         let pick = self.pill_pick.filter(|p| acts.contains(p)).or_else(|| acts.first().copied());
-        self.pill_mode = if peek_on {
+        self.pill_mode = if water_on {
+            PillMode::Water
+        } else if lowbat_on {
+            PillMode::LowBat
+        } else if peek_on {
             PillMode::Peek
         } else if flash_on {
             PillMode::Flash
@@ -1001,8 +1070,6 @@ impl App {
             PillMode::Volume
         } else if charging {
             PillMode::Charging
-        } else if self.game_fs && self.recorder.is_none() {
-            PillMode::Fps
         } else if let Some(p) = pick {
             p
         } else {
@@ -1027,15 +1094,16 @@ impl App {
         }
         let (w, h) = match self.pill_mode {
             PillMode::Peek => (380.0, 36.0),
+            PillMode::Water => (340.0, 56.0),
+            PillMode::LowBat => (320.0, 46.0),
             PillMode::Flash => (240.0, 34.0),
             PillMode::Volume => (250.0, 34.0),
             PillMode::Charging => (250.0, 34.0),
             PillMode::Recording => (176.0, 34.0),
             PillMode::Job => (340.0, 34.0),
             PillMode::Meeting => (340.0, 34.0),
-            PillMode::Fps => (250.0, 30.0),
-            PillMode::Timer => (190.0, 34.0),
-            PillMode::Match => (300.0, 34.0),
+            PillMode::Timer => (if self.running_timers_count() > 1 { 222.0 } else { 190.0 }, 34.0),
+            PillMode::Match => (328.0, 34.0),
             PillMode::Music => (if self.cfg.pill_lyrics { 440.0 } else { 380.0 }, 34.0),
             PillMode::Idle | PillMode::Tucked => {
                 let base = if self.cfg.show_seconds { 104.0 } else { 86.0 };
@@ -1100,7 +1168,8 @@ impl App {
         let cx = cx_raw.clamp(w / 2.0 + 2.0, CANVAS_W - w / 2.0 - 2.0);
         let mon_top = platform::monitor_rect_at(self.anchor.0, self.anchor.1).top;
         self.notch_on = self.cfg.notch && self.win.1 == mon_top && top_raw <= TOP_GAP * 1.6 + 1.0 && self.drag.is_none();
-        let top = if self.tucked || self.notch_on { 0.0f32.max(top_raw - TOP_GAP) } else { top_raw }.clamp(0.0, CANVAS_H - h - 2.0);
+        let compact = self.tucked || self.pill_mode == PillMode::Tucked;
+        let top = if compact || self.notch_on { 0.0f32.max(top_raw - TOP_GAP) } else { top_raw }.clamp(0.0, CANVAS_H - h - 2.0);
         self.island = Rect { left: cx - w / 2.0, top, right: cx + w / 2.0, bottom: top + h };
 
         self.update_region(cx, top, w, h, r, gw, gh);
@@ -1142,9 +1211,10 @@ impl App {
         let s = self.scale;
         let tcx = cx.clamp(tw / 2.0 + 2.0, CANVAS_W - tw / 2.0 - 2.0);
         let l = ((tcx - tw / 2.0 - 1.0) * s).floor() as i32;
-        let t = ((top - 1.0) * s).floor().max(0.0) as i32;
+        let compact = self.tucked || self.pill_mode == PillMode::Tucked;
+        let t = if top <= TOP_GAP + 2.0 { 0 } else { ((top - 1.0) * s).floor().max(0.0) as i32 };
         let rr = ((tcx + tw / 2.0 + 1.0) * s).ceil() as i32;
-        let extra = if self.tucked { 6.0 } else { 1.0 };
+        let extra = if compact { 12.0 } else { 1.0 };
         let b = ((top + th + extra) * s).ceil() as i32;
         let rad = ((r * 2.0 + 2.0) * s) as i32;
         let key = (l, t, rr, b, rad + self.notch_on as i32 * 10000);
@@ -1166,8 +1236,10 @@ impl App {
 
     fn in_island(&self, p: (f32, f32)) -> bool {
         let r = self.island;
-        let pad = if self.tucked { 6.0 } else { 0.0 };
-        p.0 >= r.left && p.0 <= r.right && p.1 >= r.top && p.1 <= r.bottom + pad
+        let compact = self.tucked || self.pill_mode == PillMode::Tucked;
+        let pad = if compact { 12.0 } else { 0.0 };
+        let top = if r.top <= TOP_GAP + 2.0 { 0.0 } else { r.top };
+        p.0 >= r.left && p.0 <= r.right && p.1 >= top && p.1 <= r.bottom + pad
     }
 
     pub fn cursor_in_island(&self) -> bool {
@@ -1176,7 +1248,7 @@ impl App {
             let _ = GetCursorPos(&mut pt);
         }
         let p = ((pt.x - self.win.0) as f32 / self.scale, (pt.y - self.win.1) as f32 / self.scale);
-        self.in_island(p)
+        self.in_island(p) || crate::web::contains(pt.x, pt.y)
     }
 
     fn client_pt(&self, lp: LPARAM) -> (f32, f32) {
@@ -1204,6 +1276,29 @@ impl App {
                 return;
             }
             match self.pill_mode {
+                PillMode::Idle | PillMode::Music if contains(self.pill_weather_r, p) => {
+                    self.set_tab(Tab::Weather);
+                    self.set_expanded(true);
+                    return;
+                }
+                PillMode::Water => {
+                    let ps = self.cfg.pill_scale.clamp(70, 160) as f32 / 100.0;
+                    if p.0 >= self.island.right - 74.0 * ps {
+                        self.drink_glass();
+                        self.flash(&format!("Harika! ({}/{})", self.health.glasses, self.health.goal), '\u{E73E}');
+                        return;
+                    }
+                    self.water_alert = None;
+                    self.set_tab(Tab::Water);
+                    self.set_expanded(true);
+                    return;
+                }
+                PillMode::LowBat => {
+                    self.lowbat = None;
+                    self.set_tab(Tab::Device);
+                    self.set_expanded(true);
+                    return;
+                }
                 PillMode::Peek if self.peek_action.is_some() => {
                     if let Some(a) = self.peek_action.take() {
                         platform::open(&a);
@@ -1348,32 +1443,16 @@ impl App {
     fn check_fullscreen(&mut self) {
         let mon = platform::monitor_rect_at(self.anchor.0, self.anchor.1);
         let fs_app = platform::fullscreen_app(self.hwnd, mon) && unsafe { GetForegroundWindow() } != crate::web::host();
-        let game_fs = fs_app && self.cfg.game_fps && self.cfg.hide_fullscreen;
-        if game_fs != self.game_fs {
-            self.game_fs = game_fs;
-            if game_fs {
-                crate::fps::start();
-                self.set_expanded(false);
-            }
-        }
-        if game_fs {
-            let pid = unsafe {
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
-                pid
-            };
-            self.fps_val = crate::fps::fps_of(pid);
-        }
         let hide_app = !self.cfg.hide_apps.is_empty() && crate::extras::foreground_exe().map(|e| self.cfg.hide_apps.contains(&e)).unwrap_or(false);
         if hide_app != self.hidden_app {
             self.hidden_app = hide_app;
             self.apply_visibility();
         }
-        let fs = self.cfg.hide_fullscreen && fs_app && !game_fs;
+        let fs = self.cfg.hide_fullscreen && fs_app;
         if fs != self.hidden_fs {
             self.hidden_fs = fs;
             self.apply_visibility();
-        } else if !fs && !self.user_hidden && self.last_topmost.elapsed().as_secs() >= 5 && self.ui.focus.is_none() {
+        } else if (!fs || self.fs_alert_active()) && !self.user_hidden && self.last_topmost.elapsed().as_secs() >= 2 && self.ui.focus.is_none() {
             self.last_topmost = Instant::now();
             unsafe {
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
@@ -1381,12 +1460,35 @@ impl App {
         }
     }
 
+    pub fn fs_alert_active(&self) -> bool {
+        if !self.cfg.fs_alerts {
+            return false;
+        }
+        let water = self.water_alert.map(|t| t.elapsed().as_millis() < crate::water::WATER_ALERT_MS).unwrap_or(false);
+        let lowbat = self.lowbat.as_ref().map(|b| b.3.elapsed().as_millis() < crate::water::LOWBAT_MS).unwrap_or(false);
+        water || lowbat
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        let alert_override = self.fs_alert_active() && !self.expanded;
+        (self.hidden_fs && !alert_override)
+            || (self.hidden_app && !alert_override)
+            || (self.game && !alert_override)
+            || self.user_hidden
+            || self.capture_mode.is_some()
+    }
+
     pub fn apply_visibility(&mut self) {
+        let alert_override = self.fs_alert_active() && !self.expanded;
+        let hide = self.is_hidden();
         unsafe {
-            if self.hidden_fs || self.hidden_app || self.user_hidden || self.game || self.capture_mode.is_some() {
+            if hide {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             } else {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                if alert_override {
+                    let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                }
                 self.dirty = true;
             }
         }
@@ -1403,9 +1505,17 @@ impl App {
         for t in self.tasks.due() {
             self.notify_user("Görev zamanı", &t, '\u{E787}');
         }
-        if self.cd.check_done() {
-            let m = (self.cd.total / 60.0).round();
-            self.notify_user("Zamanlayıcı", &format!("{m} dakikalık süre doldu"), '\u{E916}');
+        let mut done_cds = Vec::new();
+        for c in &mut self.cds {
+            if c.check_done() {
+                done_cds.push((c.id, c.total));
+            }
+        }
+        let multi = self.cds.len() > 1;
+        for (id, total) in done_cds {
+            let dur = crate::stores::fmt_clock(total, false);
+            let title = if multi { format!("Zamanlayıcı #{id}") } else { "Zamanlayıcı".to_string() };
+            self.notify_user(&title, &format!("Süre doldu ({dur})"), '\u{E916}');
             if self.cfg.sounds {
                 platform::sound(1);
             }
@@ -1416,16 +1526,11 @@ impl App {
         if idle > 300.0 {
             self.active_since = Instant::now();
         }
-        if self.cfg.health_on && !self.health.quiet() {
+        if self.cfg.health_on {
             let we = self.health.water_every;
             if we > 0 && self.water_last.elapsed() > Duration::from_secs(we as u64 * 60) && idle < 120.0 {
                 self.water_last = Instant::now();
-                let body = if self.health.glasses >= self.health.goal {
-                    "Günlük hedefe ulaştın, yine de bir yudum iyi gelir".to_string()
-                } else {
-                    format!("Bir bardak su iç ({}/{})", self.health.glasses, self.health.goal)
-                };
-                self.notify_user("Su", &body, '\u{E95E}');
+                self.trigger_water_alert(false);
             }
             let ba = self.health.break_after;
             if ba > 0 && self.active_since.elapsed() > Duration::from_secs(ba as u64 * 60) && self.break_last.elapsed() > Duration::from_secs(ba as u64 * 60) {
@@ -1442,11 +1547,31 @@ impl App {
         }
 
         if let Some((p, ch)) = platform::battery() {
-            if p <= 15 && !ch && !self.battery_warned {
+            if p <= 20 && !ch && !self.battery_warned {
                 self.battery_warned = true;
-                self.notify_user("Pil azaldı", &format!("%{p}"), '\u{E850}');
-            } else if ch || p > 20 {
+                self.trigger_lowbat("Laptop", p, false, false);
+            } else if ch || p > 25 {
                 self.battery_warned = false;
+            }
+        }
+        let bt_low: Vec<(String, u8)> = {
+            let q = self.shared.quick.lock().unwrap();
+            let mut out = Vec::new();
+            for d in &q.bt_devices {
+                if d.connected {
+                    if let Some(b) = d.battery {
+                        out.push((d.name.clone(), b));
+                    }
+                }
+            }
+            out
+        };
+        for (name, b) in bt_low {
+            if b <= 20 && !self.bt_warned.contains(&name) {
+                self.bt_warned.push(name.clone());
+                self.trigger_lowbat(&name, b, true, false);
+            } else if b > 25 {
+                self.bt_warned.retain(|x| x != &name);
             }
         }
 
@@ -1463,6 +1588,51 @@ impl App {
         }
 
         self.tick_new();
+        let can_show = !self.hidden_fs && !self.hidden_app && !self.user_hidden && !self.game && self.capture_mode.is_none();
+        if can_show {
+            unsafe {
+                if !IsWindowVisible(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+        let in_any = self.cursor_in_island();
+        if !self.expanded && !self.hovered && can_show && self.drag.is_none() {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            let mon = platform::monitor_rect_at(self.anchor.0, self.anchor.1);
+            let near_x = (pt.x - self.anchor.0).abs() <= (110.0 * self.scale) as i32;
+            let near_y = pt.y >= mon.top && pt.y <= mon.top + 4;
+            if near_x && near_y {
+                self.stowed = false;
+                self.tucked = false;
+                self.hovered = true;
+                unsafe {
+                    let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                }
+                self.on_hover_enter();
+            }
+        }
+        if self.hovered && !in_any && self.drag.is_none() && self.ui.active.is_none() {
+            self.hovered = false;
+            self.tracking = false;
+            self.ui.mouse = None;
+            unsafe {
+                let _ = KillTimer(self.hwnd, T_HOVER);
+            }
+            self.schedule_collapse();
+        }
+        if self.expanded && self.cfg.auto_collapse && !self.pinned && self.drag.is_none() && self.ui.active.is_none() && !in_any {
+            let fg = unsafe { GetForegroundWindow() };
+            if self.ui.focus.is_some() && fg != self.hwnd && fg != crate::web::host() {
+                self.set_focus(None);
+            }
+            if self.ui.focus.is_none() && self.last_interaction.elapsed().as_millis() >= self.cfg.collapse_delay.max(200) as u128 {
+                self.set_expanded(false);
+            }
+        }
         if self.cfg.auto_hide && !self.expanded && !self.hovered && !self.tucked && self.peek.is_none() && self.drag.is_none() && self.activities().is_empty() {
             if self.last_interaction.elapsed() > Duration::from_secs(self.cfg.auto_hide_delay.max(1) as u64) {
                 self.tucked = true;
@@ -1482,10 +1652,13 @@ impl App {
             let _ = KillTimer(self.hwnd, T_COLLAPSE);
             self.prev_foreground = GetForegroundWindow();
         }
-        if self.tucked && !self.stowed {
+        if self.stowed {
+            self.stowed = false;
+            self.tucked = false;
+        } else if self.tucked {
             self.tucked = false;
         }
-        if !self.expanded && self.cfg.hover_mode == 0 && !self.stowed && !self.game_fs {
+        if !self.expanded && self.cfg.hover_mode == 0 {
             unsafe {
                 SetTimer(self.hwnd, T_HOVER, self.cfg.hover_delay.max(10), None);
             }
@@ -1520,13 +1693,17 @@ impl App {
                 return Some(LRESULT(0));
             }
             WM_ACTIVATE => {
-                if (wp.0 & 0xffff) == 0
-                    && self.ui.focus.is_some() {
-                        self.set_focus(None);
+                if (wp.0 & 0xffff) == 0 {
+                    let fg = unsafe { GetForegroundWindow() };
+                    if fg != crate::web::host() {
+                        if self.ui.focus.is_some() {
+                            self.set_focus(None);
+                        }
                         if !self.cursor_in_island() {
                             self.schedule_collapse();
                         }
                     }
+                }
                 return None;
             }
             WM_APP_DATA => {
@@ -1566,6 +1743,12 @@ impl App {
                     self.hovered = inside;
                     if inside {
                         self.on_hover_enter();
+                    } else {
+                        self.last_interaction = Instant::now();
+                        unsafe {
+                            let _ = KillTimer(self.hwnd, T_HOVER);
+                        }
+                        self.schedule_collapse();
                     }
                 }
                 self.dirty = true;
@@ -1597,6 +1780,15 @@ impl App {
                                 SetCapture(self.hwnd);
                             }
                         }
+                        Some((id, HotKind::Text)) => {
+                            let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+                            self.ui.active = Some(0x6000_0000 | id);
+                            self.ui.text_press = Some((id, p, shift));
+                            self.set_focus(Some(id));
+                            unsafe {
+                                SetCapture(self.hwnd);
+                            }
+                        }
                         Some(_) => {}
                         None if !self.cfg.pos_locked => {
                             let mut pt = POINT::default();
@@ -1616,6 +1808,14 @@ impl App {
                 self.ui.dbl = true;
                 self.ui.down = true;
                 self.ui.press = Some(p);
+                if self.in_island(p) && self.expanded {
+                    if let Some((id, HotKind::Text)) = self.hot_at(p) {
+                        self.ui.active = Some(0x6800_0000 | id);
+                        self.ui.text_dbl = Some((id, p));
+                        self.set_focus(Some(id));
+                        self.dirty = true;
+                    }
+                }
             }
             WM_LBUTTONUP => {
                 let p = self.client_pt(lp);
@@ -1624,6 +1824,7 @@ impl App {
                     let _ = ReleaseCapture();
                 }
                 if self.ui.active.take().is_some() {
+                    self.ui.sb_grab = None;
                     self.dirty = true;
                     return Some(LRESULT(0));
                 }
@@ -1724,6 +1925,7 @@ impl App {
                         b.key(vk, ctrl, shift);
                     }
                     self.ui.caret_on = true;
+                    self.last_interaction = Instant::now();
                 }
                 self.dirty = true;
             }
@@ -1741,6 +1943,7 @@ impl App {
                     if let (Some(c), Some(b)) = (ch, self.edits.get_mut(&f)) {
                         b.char_in(c);
                     }
+                    self.last_interaction = Instant::now();
                     self.dirty = true;
                 }
             }
@@ -1751,10 +1954,11 @@ impl App {
                             self.set_expanded(false);
                         } else {
                             self.user_hidden = false;
+                            self.stowed = false;
+                            self.tucked = false;
                             self.apply_visibility();
                             self.set_tab(Tab::Find);
                             self.set_expanded(true);
-                            self.pinned = true;
                             self.edit_mut(crate::pages::ID_SEARCH, false).clear();
                             self.set_focus(Some(crate::pages::ID_SEARCH));
                         }
@@ -1784,11 +1988,12 @@ impl App {
                             self.set_expanded(false);
                         } else {
                             self.user_hidden = false;
+                            self.stowed = false;
+                            self.tucked = false;
                             self.apply_visibility();
                             self.cfg.ai_mode = 1;
                             self.set_tab(Tab::Assist);
                             self.set_expanded(true);
-                            self.pinned = true;
                             self.set_focus(Some(crate::pages::ID_ASK));
                         }
                     }
@@ -1800,7 +2005,7 @@ impl App {
                 T_TICK => self.tick(),
                 T_COLLAPSE => unsafe {
                     let _ = KillTimer(self.hwnd, T_COLLAPSE);
-                    if !self.cursor_in_island() && !self.pinned {
+                    if !self.cursor_in_island() && !self.pinned && self.drag.is_none() && self.ui.active.is_none() {
                         self.set_expanded(false);
                     }
                 },
@@ -1815,6 +2020,13 @@ impl App {
                     if self.peek.as_ref().map(|p| p.1.elapsed().as_millis() >= 4500).unwrap_or(false) {
                         self.peek = None;
                     }
+                    if self.water_alert.map(|t| t.elapsed().as_millis() >= crate::water::WATER_ALERT_MS).unwrap_or(false) {
+                        self.water_alert = None;
+                    }
+                    if self.lowbat.as_ref().map(|b| b.3.elapsed().as_millis() >= crate::water::LOWBAT_MS).unwrap_or(false) {
+                        self.lowbat = None;
+                    }
+                    self.apply_visibility();
                     self.last_interaction = Instant::now();
                     self.dirty = true;
                 },

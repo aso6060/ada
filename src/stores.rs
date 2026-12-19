@@ -34,7 +34,7 @@ pub struct Notes {
 impl Notes {
     pub fn load() -> Self {
         let mut list: Vec<Note> = load_json("notlar.json");
-        list.sort_by(|a, b| b.updated.cmp(&a.updated));
+        list.sort_by_key(|a| std::cmp::Reverse(a.updated));
         Self { list, dirty: None }
     }
     pub fn new_note(&mut self) -> u64 {
@@ -276,28 +276,6 @@ pub fn parse_reminder(text: &str) -> Option<(i64, String)> {
     None
 }
 
-pub fn parse_duration(text: &str) -> Option<f64> {
-    let t = text.trim().to_lowercase();
-    if t.is_empty() {
-        return None;
-    }
-    if let Some((a, b)) = t.split_once(':') {
-        let parts: Vec<&str> = t.split(':').collect();
-        if parts.len() == 3 {
-            let v: Vec<f64> = parts.iter().filter_map(|p| p.trim().parse().ok()).collect();
-            if v.len() == 3 {
-                return Some(v[0] * 3600.0 + v[1] * 60.0 + v[2]);
-            }
-        }
-        let (m, s): (f64, f64) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
-        return Some(m * 60.0 + s);
-    }
-    if let Ok(m) = t.replace(',', ".").parse::<f64>() {
-        return if m > 0.0 { Some(m * 60.0) } else { None };
-    }
-    parse_reminder(&t).map(|(at, _)| (at - now_ts()) as f64).filter(|s| *s > 0.0)
-}
-
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Health {
@@ -332,18 +310,11 @@ impl Health {
             self.glasses = 0;
         }
     }
-    pub fn quiet(&self) -> bool {
-        let h = chrono::Timelike::hour(&Local::now());
-        if self.quiet_from > self.quiet_to {
-            h >= self.quiet_from || h < self.quiet_to
-        } else {
-            h >= self.quiet_from && h < self.quiet_to
-        }
-    }
 }
 
 #[derive(Default)]
 pub struct Countdown {
+    pub id: u32,
     pub total: f64,
     pub left: f64,
     pub end: Option<Instant>,
@@ -351,6 +322,9 @@ pub struct Countdown {
 }
 
 impl Countdown {
+    pub fn with_secs(id: u32, secs: f64) -> Self {
+        Self { id, total: secs, left: secs, end: None, done_at: None }
+    }
     pub fn remaining(&self) -> f64 {
         match self.end {
             Some(e) => e.saturating_duration_since(Instant::now()).as_secs_f64(),
@@ -420,7 +394,7 @@ impl Stopwatch {
     }
     pub fn lap(&mut self) {
         if self.start.is_some() {
-            self.laps.insert(0, self.elapsed());
+            self.laps.push(self.elapsed());
         }
     }
     pub fn reset(&mut self) {
@@ -430,16 +404,22 @@ impl Stopwatch {
 
 pub fn fmt_clock(s: f64, tenths: bool) -> String {
     let s = s.max(0.0);
-    let whole = if tenths { s.floor() } else { s.ceil() } as u64;
-    let base = if whole >= 3600 {
-        format!("{}:{:02}:{:02}", whole / 3600, (whole / 60) % 60, whole % 60)
-    } else {
-        format!("{:02}:{:02}", whole / 60, whole % 60)
-    };
     if tenths {
-        format!("{base}.{}", ((s.fract()) * 10.0).floor() as u32)
+        let tt = (s * 10.0).floor() as u64;
+        let whole = tt / 10;
+        let tenth = tt % 10;
+        if whole >= 3600 {
+            format!("{}:{:02}:{:02}.{tenth}", whole / 3600, (whole / 60) % 60, whole % 60)
+        } else {
+            format!("{:02}:{:02}.{tenth}", whole / 60, whole % 60)
+        }
     } else {
-        base
+        let whole = s.ceil() as u64;
+        if whole >= 3600 {
+            format!("{}:{:02}:{:02}", whole / 3600, (whole / 60) % 60, whole % 60)
+        } else {
+            format!("{:02}:{:02}", whole / 60, whole % 60)
+        }
     }
 }
 

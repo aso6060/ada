@@ -294,7 +294,21 @@ fn pretty_app(id: &str) -> String {
     base.trim_end_matches(".exe").to_string()
 }
 
-const ART: u32 = 160;
+const ART_MAX: u32 = 640;
+
+fn row_dark(buf: &[u8], w: usize, y: usize) -> bool {
+    let row = &buf[y * w * 4..(y + 1) * w * 4];
+    let step = (w / 24).max(1);
+    let mut x = 0;
+    while x < w {
+        let p = &row[x * 4..x * 4 + 4];
+        if p[0] > 16 || p[1] > 16 || p[2] > 16 {
+            return false;
+        }
+        x += step;
+    }
+    true
+}
 
 fn load_thumbnail(p: &GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
@@ -310,17 +324,36 @@ fn load_thumbnail(p: &GlobalSystemMediaTransportControlsSessionMediaProperties) 
         if w == 0 || h == 0 {
             return None;
         }
-        let s = ART as f32 / w.min(h) as f32;
-        let sw = ((w as f32 * s).round() as u32).max(ART);
-        let sh = ((h as f32 * s).round() as u32).max(ART);
-        let scaler = wic.CreateBitmapScaler().ok()?;
-        scaler.Initialize(&frame, sw, sh, WICBitmapInterpolationModeFant).ok()?;
+        let (sw, sh, src): (u32, u32, IWICBitmapSource) = if w.max(h) > ART_MAX {
+            let s = ART_MAX as f32 / w.max(h) as f32;
+            let nw = ((w as f32 * s).round() as u32).max(1);
+            let nh = ((h as f32 * s).round() as u32).max(1);
+            let scaler = wic.CreateBitmapScaler().ok()?;
+            scaler.Initialize(&frame, nw, nh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+            (nw, nh, scaler.into())
+        } else {
+            (w, h, frame.into())
+        };
         let conv = wic.CreateFormatConverter().ok()?;
-        conv.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
+        conv.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
             .ok()?;
-        let rc = WICRect { X: ((sw - ART) / 2) as i32, Y: ((sh - ART) / 2) as i32, Width: ART as i32, Height: ART as i32 };
-        let mut buf = vec![0u8; (ART * ART * 4) as usize];
-        conv.CopyPixels(&rc, ART * 4, &mut buf).ok()?;
-        Some((ART, ART, buf))
+        let mut buf = vec![0u8; (sw * sh * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), sw * 4, &mut buf).ok()?;
+        let (uw, uh) = (sw as usize, sh as usize);
+        let lim = uh / 4;
+        let mut top = 0usize;
+        while top < lim && row_dark(&buf, uw, top) {
+            top += 1;
+        }
+        let mut bot = 0usize;
+        while bot < lim && row_dark(&buf, uw, uh - 1 - bot) {
+            bot += 1;
+        }
+        if top >= 4 && bot >= 4 && top.abs_diff(bot) <= 8 && uh > top + bot + 32 {
+            let nh = uh - top - bot;
+            let trimmed = buf[top * uw * 4..(top + nh) * uw * 4].to_vec();
+            return Some((sw, nh as u32, trimmed));
+        }
+        Some((sw, sh, buf))
     }
 }

@@ -8,6 +8,7 @@ pub struct TextBuf {
     pub submitted: bool,
     pub scroll: f32,
     pub vmove: i32,
+    pub follow: bool,
 }
 
 impl TextBuf {
@@ -44,6 +45,7 @@ impl TextBuf {
             self.caret = a;
             self.anchor = None;
             self.changed = true;
+            self.follow = true;
             return true;
         }
         self.anchor = None;
@@ -56,6 +58,7 @@ impl TextBuf {
         self.text.insert_str(self.caret, &s);
         self.caret += s.len();
         self.changed = true;
+        self.follow = true;
     }
 
     fn prev(&self, i: usize) -> usize {
@@ -104,6 +107,7 @@ impl TextBuf {
             self.anchor = None;
         }
         self.caret = to;
+        self.follow = true;
     }
 
     pub fn select_all(&mut self) {
@@ -119,6 +123,7 @@ impl TextBuf {
                     self.text.replace_range(p..self.caret, "");
                     self.caret = p;
                     self.changed = true;
+                    self.follow = true;
                 }
             }
             0x2E => {
@@ -126,6 +131,7 @@ impl TextBuf {
                     let n = if ctrl { self.word_right(self.caret) } else { self.next(self.caret) };
                     self.text.replace_range(self.caret..n, "");
                     self.changed = true;
+                    self.follow = true;
                 }
             }
             0x25 => {
@@ -163,6 +169,7 @@ impl TextBuf {
                     self.anchor = None;
                 }
                 self.vmove += if vk == 0x26 { -1 } else { 1 };
+                self.follow = true;
             }
             0x0D => {
                 if self.multiline && !ctrl {

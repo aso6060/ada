@@ -9,6 +9,9 @@ use crate::theme::{GREEN, RED, SWATCHES, THEMES};
 use crate::ui::*;
 use crate::widgets::{hex3, mix3, Btn, HotKind};
 
+const SC_FIND: u32 = 219;
+const SC_TR_OUT: u32 = 220;
+
 impl App {
     pub fn thumb(&mut self, path: &str, max: u32) -> Option<(windows::Win32::Graphics::Direct2D::ID2D1Bitmap, u32, u32)> {
         if !self.img_cache.contains_key(path) {
@@ -197,11 +200,13 @@ impl App {
         let st = self.shared.ai.lock().unwrap().clone();
         let half = (b.right - b.left - 12.0) / 2.0;
         let mut x = b.left;
+        let mut lang_changed = false;
         for (code, name) in crate::ai::LANGS.iter() {
             let w = self.gfx.measure(name, 12.0, 550) + 24.0;
-            if self.button(rect(x, b.top, w, 26.0), name, Btn::Chip(self.cfg.translate_to == *code)) {
+            if self.button(rect(x, b.top, w, 26.0), name, Btn::Chip(self.cfg.translate_to == *code)) && self.cfg.translate_to != *code {
                 self.cfg.translate_to = code.to_string();
                 self.save_cfg();
+                lang_changed = true;
             }
             x += w + 6.0;
         }
@@ -215,13 +220,24 @@ impl App {
         } else if st.tr_out.is_empty() {
             self.gfx.text("Çeviri burada görünecek", outr, 12.5, 400, th.muted(0.8), Align::Center);
         } else {
-            self.gfx.text_wrap_raw(&st.tr_out, inset(outr, 12.0), 13.0, 400, th.text(1.0), Align::Left);
+            let sr = inset(outr, 10.0);
+            let off = self.begin_scroll(SC_TR_OUT, sr);
+            let tw = (sr.right - sr.left - 12.0).max(40.0);
+            let h = if let Some(l) = self.gfx.layout(&st.tr_out, tw, 13.0, 400, true) {
+                let lh = self.gfx.layout_height(&l);
+                self.gfx.draw_layout(&l, sr.left + 2.0, sr.top + 2.0 - off, th.text(1.0));
+                lh + 8.0
+            } else {
+                0.0
+            };
+            self.end_scroll(SC_TR_OUT, sr, h);
         }
         let by = b.bottom - 36.0;
         let go = self.button(rect(b.left, by, 120.0, 34.0), "Çevir", Btn::Accent);
-        if (go || submit) && !st.tr_busy {
+        if (go || submit || (lang_changed && !st.tr_out.is_empty())) && !st.tr_busy {
             let t = self.edit_text(ID_TR_IN).trim().to_string();
             if !t.is_empty() {
+                self.reset_scroll(SC_TR_OUT);
                 crate::ai::translate(self.shared.clone(), t, self.cfg.translate_to.clone());
             }
         }
@@ -619,8 +635,13 @@ impl App {
         if submit && !results.is_empty() {
             run = Some(self.search_sel.min(results.len() - 1));
         }
+        let lr = rect(c.left, c.top + 54.0, c.right - c.left, c.bottom - c.top - 54.0);
+        let off = self.begin_scroll(SC_FIND, lr);
         for (i, e) in results.iter().enumerate() {
-            let r = rect(c.left, c.top + 56.0 + i as f32 * 36.0, c.right - c.left, 34.0);
+            let r = rect(lr.left, lr.top + 2.0 + i as f32 * 36.0 - off, lr.right - lr.left - 12.0, 34.0);
+            if r.bottom < lr.top || r.top > lr.bottom {
+                continue;
+            }
             let sel = i == self.search_sel;
             let hov = self.mouse_in(r);
             if sel {
@@ -638,13 +659,14 @@ impl App {
             };
             self.icon_tile(rect(r.left + 6.0, r.top + 5.0, 24.0, 24.0), icon, col, 1.0);
             let name = if matches!(e.kind, EntryKind::Setting | EntryKind::Web) { tr(&e.name) } else { e.name.as_str().into() };
-            self.gfx.text_raw(&name, rect(r.left + 40.0, r.top, 330.0, 34.0), 13.0, if sel { 650 } else { 500 }, th.text(1.0), Align::Left);
-            self.gfx.text(&e.detail, rect(r.left + 380.0, r.top, r.right - r.left - 392.0, 34.0), 11.0, 400, th.muted(0.9), Align::Right);
+            self.gfx.text_raw(&name, rect(r.left + 40.0, r.top, 320.0, 34.0), 13.0, if sel { 650 } else { 500 }, th.text(1.0), Align::Left);
+            self.gfx.text(&e.detail, rect(r.left + 370.0, r.top, r.right - r.left - 382.0, 34.0), 11.0, 400, th.muted(0.9), Align::Right);
             self.hot(r, 0, HotKind::Button);
             if self.take_click(r) {
                 run = Some(i);
             }
         }
+        self.end_scroll(SC_FIND, lr, results.len() as f32 * 36.0 + 4.0);
         if let Some(i) = run {
             let e = results[i].clone();
             match e.kind {
@@ -661,25 +683,23 @@ impl App {
 
     pub fn page_settings(&mut self, c: Rect) {
         let th = self.th;
-        let nav: [(char, &str, (u32, u32)); 11] = [
+        let nav: [(char, &str, (u32, u32)); 9] = [
             ('\u{E790}', "Görünüm", (0xFF7AB8, 0xE0337E)),
             ('\u{E7F4}', "Ada", (0xB79BFF, 0x7445F0)),
+            ('\u{E75B}', "Dock & Kutular", (0xFFB547, 0xD9771A)),
             ('\u{E8A9}', "Sekmeler", (0x6AAEFF, 0x2D62EA)),
             ('\0', "Spor", (0x3EE08F, 0x0E9F6E)),
-            ('\u{EB51}', "Hatırlatma", (0xFF8296, 0xE5304F)),
-            ('\u{EA80}', "Asistan", (0xB79BFF, 0x5A3BD0)),
-            ('\u{E115}', "Genel", (0xA8AEBB, 0x5A606E)),
+            ('\u{EA80}', "Asistan & Takvim", (0xB79BFF, 0x5A3BD0)),
             ('\u{E765}', "Kısayollar", (0xFFC15E, 0xF07A12)),
-            ('\u{E945}', "Özellikler", (0x3EE08F, 0x0E9F6E)),
+            ('\u{E115}', "Genel", (0xA8AEBB, 0x5A606E)),
             ('\u{E9D9}', "Kontrol", (0x6AAEFF, 0x2D62EA)),
-            ('\u{E75B}', "Dock", (0xFFB547, 0xD9771A)),
         ];
-        let nw = 160.0;
+        let nw = 166.0;
         let nr = rect(c.left, c.top, nw, c.bottom - c.top - 4.0);
         self.gfx.fill_rr(nr, 18.0, th.ov(0.045));
         let sub = (self.cfg.settings_sub as usize).min(nav.len() - 1);
         for (i, (ic, name, col)) in nav.iter().enumerate() {
-            let r = rect(nr.left + 6.0, nr.top + 5.0 + i as f32 * 38.5, nw - 12.0, 35.0);
+            let r = rect(nr.left + 6.0, nr.top + 6.0 + i as f32 * 40.0, nw - 12.0, 36.0);
             let sel = i == sub;
             let hov = self.mouse_in(r);
             if sel {
@@ -687,8 +707,8 @@ impl App {
             } else if hov {
                 self.gfx.fill_rr(r, 12.0, th.ov(0.08));
             }
-            self.icon_tile(rect(r.left + 8.0, r.top + 5.0, 25.0, 25.0), *ic, *col, 1.0);
-            self.gfx.text(name, rect(r.left + 44.0, r.top, nw - 60.0, 35.0), 12.5, if sel { 700 } else { 550 }, th.text(if sel { 1.0 } else { 0.85 }), Align::Left);
+            self.icon_tile(rect(r.left + 8.0, r.top + 5.5, 25.0, 25.0), *ic, *col, 1.0);
+            self.gfx.text(name, rect(r.left + 42.0, r.top, nw - 56.0, 36.0), 12.0, if sel { 700 } else { 550 }, th.text(if sel { 1.0 } else { 0.85 }), Align::Left);
             self.hot(r, 0, HotKind::Button);
             if self.take_click(r) && !sel {
                 self.cfg.settings_sub = i as u8;
@@ -698,24 +718,22 @@ impl App {
             }
         }
         let body = rect(c.left + nw + 16.0, c.top, c.right - c.left - nw - 16.0, c.bottom - c.top - 4.0);
-        self.gfx.text(nav[sub].1, rect(body.left + 2.0, body.top, 300.0, 26.0), 17.0, 750, th.text(1.0), Align::Left);
+        self.gfx.text(nav[sub].1, rect(body.left + 2.0, body.top, 320.0, 26.0), 17.0, 750, th.text(1.0), Align::Left);
         let inner = rect(body.left, body.top + 36.0, body.right - body.left, body.bottom - body.top - 36.0);
         let off = self.begin_scroll(SC_SETTINGS, inner);
-        let r = rect(inner.left, inner.top - off, inner.right - inner.left - 10.0, 0.0);
+        let r = rect(inner.left, inner.top - off, inner.right - inner.left - 12.0, 0.0);
         let h = match sub {
             0 => self.set_look(r),
             1 => self.set_island(r),
-            2 => self.set_tabs(r),
-            3 => self.set_sport(r),
-            4 => self.set_health(r),
+            2 => self.set_dock(r),
+            3 => self.set_tabs(r),
+            4 => self.set_sport(r),
             5 => self.set_ai(r),
-            6 => self.set_general(r),
-            7 => self.set_keys(r),
-            8 => self.set_features(r),
-            9 => self.set_check(r),
-            _ => self.set_dock(r),
+            6 => self.set_keys(r),
+            7 => self.set_general(r),
+            _ => self.set_check(r),
         };
-        self.end_scroll(SC_SETTINGS, inner, h + 8.0);
+        self.end_scroll(SC_SETTINGS, inner, h + 10.0);
     }
 
     pub fn section(&mut self, x: f32, y: f32, w: f32, s: &str) {
@@ -723,12 +741,14 @@ impl App {
         self.gfx.text(s, rect(x + 2.0, y, w, 20.0), 11.0, 700, c, Align::Left);
     }
 
-    pub fn toggles(&mut self, r: Rect, y: f32, items: &[(&str, fn(&mut crate::config::Config) -> &mut bool)]) -> f32 {
+    pub fn toggles(&mut self, r: Rect, y: f32, items: &[(&str, &str, fn(&mut crate::config::Config) -> &mut bool)]) -> f32 {
         let w = r.right - r.left;
-        for (i, (label, get)) in items.iter().enumerate() {
-            let rr = rect(r.left, y + i as f32 * 42.0, w, 38.0);
+        let mut cy = y;
+        for (label, desc, get) in items {
+            let rh = if desc.is_empty() { 38.0 } else { 48.0 };
+            let rr = rect(r.left, cy, w, rh);
             let on = *get(&mut self.cfg);
-            if self.toggle_row(rr, label, on) {
+            if self.toggle_row(rr, label, desc, on) {
                 let f = get(&mut self.cfg);
                 *f = !*f;
                 self.save_cfg();
@@ -736,14 +756,16 @@ impl App {
                     crate::platform::set_autostart(self.cfg.start_with_windows);
                 }
             }
+            cy += rh + 4.0;
         }
-        items.len() as f32 * 42.0
+        cy - y
     }
 
     fn set_look(&mut self, r: Rect) -> f32 {
         let th = self.th;
         let w = r.right - r.left;
         let mut y = r.top;
+        let before = (self.cfg.wall_accent, self.cfg.notch);
         self.section(r.left, y, w, "TEMA");
         y += 24.0;
         let cols = 4usize;
@@ -771,11 +793,15 @@ impl App {
         y += THEMES.len().div_ceil(cols) as f32 * 82.0 + 8.0;
         self.section(r.left, y, w, "VURGU RENGİ");
         y += 24.0;
-        let auto = rect(r.left, y, 30.0, 30.0);
+        let cols_sw = 13usize;
+        let step = ((w - 2.0) / cols_sw as f32).min(33.5);
+        let row_h = 34.0;
+        let auto = rect(r.left, y, 28.0, 28.0);
         let auto_on = self.cfg.accent.is_none();
-        self.gfx.fill_rr_grad(auto, 15.0, rgba(THEMES[(self.cfg.theme as usize).min(6)].accent, 1.0), rgba(THEMES[(self.cfg.theme as usize).min(6)].accent2, 1.0));
+        let cur_th = &THEMES[(self.cfg.theme as usize).min(THEMES.len() - 1)];
+        self.gfx.fill_rr_grad(auto, 14.0, rgba(cur_th.accent, 1.0), rgba(cur_th.accent2, 1.0));
         if auto_on {
-            self.gfx.ring(auto.left + 15.0, auto.top + 15.0, 17.0, th.text(1.0), 2.0);
+            self.gfx.ring(auto.left + 14.0, auto.top + 14.0, 15.5, th.text(1.0), 2.0);
         }
         self.tip(auto, "Temanın rengi");
         self.hot(auto, 0, HotKind::Button);
@@ -783,22 +809,56 @@ impl App {
             self.cfg.accent = None;
             self.save_cfg();
         }
-        let step = ((w - 40.0) / SWATCHES.len() as f32).min(36.0);
         for (i, sw) in SWATCHES.iter().enumerate() {
-            let cx = r.left + 40.0 + i as f32 * step;
-            let rr = rect(cx, y, 30.0, 30.0);
+            let slot = i + 1;
+            let cx = r.left + (slot % cols_sw) as f32 * step;
+            let cy = y + (slot / cols_sw) as f32 * row_h;
+            let rr = rect(cx, cy, 28.0, 28.0);
             let sel = self.cfg.accent == Some(i as u8);
+            let big = self.mouse_in(rr) || sel;
+            let rad = if big { 12.0 } else { 10.5 };
+            self.gfx.circle(cx + 14.0, cy + 14.0, rad, rgba(*sw, 1.0));
+            self.gfx.ring(cx + 14.0, cy + 14.0, rad, th.ov(0.26), 1.0);
             if sel {
-                self.gfx.ring(cx + 15.0, y + 15.0, 16.0, th.text(1.0), 2.0);
+                self.gfx.ring(cx + 14.0, cy + 14.0, 15.0, th.text(1.0), 2.0);
             }
-            self.gfx.circle(cx + 15.0, y + 15.0, if self.mouse_in(rr) || sel { 12.5 } else { 11.0 }, rgba(*sw, 1.0));
+            self.tip(rr, crate::theme::SWATCH_NAMES[i]);
             self.hot(rr, 0, HotKind::Button);
             if self.take_click(rr) {
                 self.cfg.accent = Some(i as u8);
                 self.save_cfg();
             }
         }
-        y += 46.0;
+        let rows_sw = (SWATCHES.len() + 1).div_ceil(cols_sw);
+        y += rows_sw as f32 * row_h + 10.0;
+        y += self.set_osd_colors(r, y);
+        self.section(r.left, y, w, "STİL VE EFEKTLER");
+        y += 24.0;
+        y += self.toggles(
+            r,
+            y,
+            &[
+                ("Çentik görünümü", "Ekranın üst kenarına yapışık MacBook benzeri çentik şekli.", |c| &mut c.notch),
+                ("Müzikte albüm kapağı renkleri", "Çalan şarkının kapağına göre ada renklerini uyarlar.", |c| &mut c.art_colors),
+                ("Duvar kağıdından renk al", "Ada, dock, köşe ve kutu renklerini duvar kağıdına göre ayarlar.", |c| &mut c.wall_accent),
+                ("Şarj takılınca animasyon", "Şarj kablosu takıldığında üst adada şarj animasyonu gösterir.", |c| &mut c.charge_anim),
+            ],
+        );
+        if before.0 != self.cfg.wall_accent {
+            if self.cfg.wall_accent {
+                self.cfg.accent = None;
+                self.cfg.wall_color = crate::extras::wallpaper_color();
+            }
+            self.save_cfg();
+        }
+        if before.1 != self.cfg.notch {
+            if self.cfg.notch {
+                self.center_top();
+            } else {
+                self.place_window();
+            }
+        }
+        y += 8.0;
         self.section(r.left, y, w, "SAYDAMLIK VE BOYUT");
         y += 24.0;
         let sliders: [(u32, &str, f32, String); 3] = [
@@ -839,13 +899,13 @@ impl App {
     fn set_island(&mut self, r: Rect) -> f32 {
         let w = r.right - r.left;
         let mut y = r.top;
-        self.section(r.left, y, w, "FARE ÜZERİNE GELİNCE");
+        self.section(r.left, y, w, "AÇILMA VE KAPANMA");
         y += 24.0;
         if let Some(i) = self.segmented(rect(r.left, y, w, 34.0), &["Paneli aç", "Sadece büyü", "Bir şey yapma"], self.cfg.hover_mode as usize) {
             self.cfg.hover_mode = i as u8;
             self.save_cfg();
         }
-        y += 44.0;
+        y += 42.0;
         let d1 = self.stepper(rect(r.left, y, w, 40.0), "Açılma gecikmesi", &format!("{} ms", self.cfg.hover_delay));
         if d1 != 0 {
             self.cfg.hover_delay = (self.cfg.hover_delay as i32 + d1 * 50).clamp(0, 1500) as u32;
@@ -857,31 +917,14 @@ impl App {
             self.cfg.collapse_delay = (self.cfg.collapse_delay as i32 + d2 * 50).clamp(50, 3000) as u32;
             self.save_cfg();
         }
-        y += 54.0;
-        self.section(r.left, y, w, "KÜÇÜK ADADA GÖSTER");
-        y += 24.0;
+        y += 48.0;
         y += self.toggles(
             r,
             y,
             &[
-                ("Saniyeyi göster", |c| &mut c.show_seconds),
-                ("İşlemci sıcaklığı", |c| &mut c.pill_temps),
-                ("Takımımın canlı skoru", |c| &mut c.pill_scores),
-                ("Şarkı sözü (varsa)", |c| &mut c.pill_lyrics),
-                ("Müzik çubukları", |c| &mut c.music_bars),
-            ],
-        );
-        y += 10.0;
-        self.section(r.left, y, w, "DAVRANIŞ");
-        y += 24.0;
-        y += self.toggles(
-            r,
-            y,
-            &[
-                ("Fare çıkınca kapan", |c| &mut c.auto_collapse),
-                ("Kullanmayınca ince çizgiye dön", |c| &mut c.auto_hide),
-                ("Tam ekranda (oyun, video) gizle", |c| &mut c.hide_fullscreen),
-                ("Tekerlekle ses ayarı", |c| &mut c.wheel_volume),
+                ("Fare çıkınca kapan", "İmleç adadan ayrıldığında panel otomatik olarak küçülür.", |c| &mut c.auto_collapse),
+                ("Kullanmayınca ince çizgiye dön", "İşlem yapılmadığında küçük ada üstte ince çizgiye dönüşür.", |c| &mut c.auto_hide),
+                ("Büyütülmüş pencerede ince çizgiye küçül", "Tam ekran olmayan büyütülmüş pencerelerde (tarayıcı vb.) sekmeleri kapatmamak için ince çizgiye küçülür.", |c| &mut c.shrink_maximized),
             ],
         );
         if self.cfg.auto_hide {
@@ -892,8 +935,47 @@ impl App {
             }
             y += 46.0;
         }
-        y += 10.0;
-        y += self.set_idle(r, y);
+        y += 8.0;
+        self.section(r.left, y, w, "BOŞTAYKEN (ÇALAN BİR ŞEY YOKKEN)");
+        y += 24.0;
+        if let Some(i) = self.segmented(rect(r.left, y, w, 32.0), &["Saat", "İnce çizgi", "Boş hap", "Gizli"], self.cfg.idle_mode as usize) {
+            self.cfg.idle_mode = i as u8;
+            self.save_cfg();
+        }
+        y += 44.0;
+        self.section(r.left, y, w, "KONUM VE GİZLEME");
+        y += 24.0;
+        y += self.toggles(
+            r,
+            y,
+            &[
+                ("Konumu kilitle", "Adayı fareyle yanlışlıkla sürükleyip yerini değiştirmeni engeller.", |c| &mut c.pos_locked),
+                ("Fareyle başka ekrana geç", "Birden fazla monitörde imleci diğer ekrana götürünce ada oraya taşınır.", |c| &mut c.follow_mouse),
+                ("Tam ekranda (oyun, video) gizle", "Yalnızca gerçek tam ekranda (oyun, F11, tam ekran video) gizler; normal tarayıcıda gizlemez.", |c| &mut c.hide_fullscreen),
+                ("Tam ekranda su ve pil uyarılarını göster", "Tam ekranda gizliyken bile su içme ve düşük pil/gamepad uyarısı gösterir.", |c| &mut c.fs_alerts),
+            ],
+        );
+        y += 6.0;
+        y += self.set_hide_apps(r, y);
+        y += 8.0;
+        self.section(r.left, y, w, "KÜÇÜK ADADA GÖSTER");
+        y += 24.0;
+        y += self.toggles(
+            r,
+            y,
+            &[
+                ("Saniyeyi göster", "Küçük adadaki saatte saniyeleri de gösterir.", |c| &mut c.show_seconds),
+                ("İşlemci sıcaklığı", "Sensör okunabiliyorsa küçük adada CPU sıcaklığını gösterir.", |c| &mut c.pill_temps),
+                ("Takımımın canlı skoru", "Seçili takımlarının maçı varken canlı skoru küçük adada gösterir.", |c| &mut c.pill_scores),
+                ("Şarkı sözü (varsa)", "Çalan şarkının senkronize sözlerini küçük adada kaydırır.", |c| &mut c.pill_lyrics),
+                ("Müzik çubukları", "Müzik çalarken küçük adada hareketli ses çubukları gösterir.", |c| &mut c.music_bars),
+                ("Ses ve parlaklık değişimi", "Ses veya ekran parlaklığı değişince üst adada çubuk gösterir.", |c| &mut c.osd),
+                ("Caps Lock ve klavye düzeni", "Caps Lock veya klavye dili değişince kısa bildirim gösterir.", |c| &mut c.key_notices),
+                ("Mikrofon ve kamera kullanımı", "Bir uygulama mikrofon veya kamera kullanınca gizlilik noktası gösterir.", |c| &mut c.privacy_dots),
+                ("İndirme ve kopyalama ilerlemesi", "Dosya kopyalama, indirme veya arşiv işlemlerini küçük adada takip eder.", |c| &mut c.show_jobs),
+                ("Tekerlekle ses ayarı", "Küçük adanın üzerindeyken fare tekerleğiyle sistem sesini değiştirir.", |c| &mut c.wheel_volume),
+            ],
+        );
         y - r.top
     }
 
@@ -975,41 +1057,14 @@ impl App {
         );
         y += 42.0;
         y += self.team_picker(r.left, y, w, true) + 14.0;
-        y += self.toggles(r, y, &[("Canlı skoru küçük adada göster", |c| &mut c.pill_scores), ("Gol olunca haber ver", |c| &mut c.goal_alerts)]);
-        y - r.top
-    }
-
-    fn set_health(&mut self, r: Rect) -> f32 {
-        let th = self.th;
-        let w = r.right - r.left;
-        let mut y = r.top;
-        y += self.toggles(r, y, &[("Su ve mola hatırlatıcıları", |c| &mut c.health_on)]);
-        y += 6.0;
-        if !self.cfg.health_on {
-            self.gfx.text_wrap("Açarsan belli aralıklarla su içmeni ve uzun süre ekran başında kalınca mola vermeni hatırlatır.", rect(r.left + 2.0, y, w - 4.0, 40.0), 11.5, 400, th.muted(1.0), Align::Left);
-            return y + 44.0 - r.top;
-        }
-        let fmt_min = |m: u32| if m == 0 { "Kapalı".to_string() } else { format!("{m} dk") };
-        let items = [
-            ("Su: her", fmt_min(self.health.water_every)),
-            ("Mola: kesintisiz çalışınca", fmt_min(self.health.break_after)),
-            ("Sessiz saat başlangıcı", format!("{:02}:00", self.health.quiet_from)),
-            ("Sessiz saat bitişi", format!("{:02}:00", self.health.quiet_to)),
-        ];
-        for (i, (label, val)) in items.iter().enumerate() {
-            let d = self.stepper(rect(r.left, y, w, 40.0), label, val);
-            if d != 0 {
-                let h = &mut self.health;
-                match i {
-                    0 => h.water_every = (h.water_every as i32 + d * 15).clamp(0, 240) as u32,
-                    1 => h.break_after = (h.break_after as i32 + d * 5).clamp(0, 180) as u32,
-                    2 => h.quiet_from = ((h.quiet_from as i32 + d).rem_euclid(24)) as u32,
-                    _ => h.quiet_to = ((h.quiet_to as i32 + d).rem_euclid(24)) as u32,
-                }
-                h.save();
-            }
-            y += 46.0;
-        }
+        y += self.toggles(
+            r,
+            y,
+            &[
+                ("Canlı skoru küçük adada göster", "Seçili takımlarının maçı varken skoru üst adada canlı gösterir.", |c| &mut c.pill_scores),
+                ("Gol olunca haber ver", "Tuttuğun takımların maçında gol olduğunda üstten bildirim verir.", |c| &mut c.goal_alerts),
+            ],
+        );
         y - r.top
     }
 
@@ -1017,15 +1072,17 @@ impl App {
         let th = self.th;
         let w = r.right - r.left;
         let mut y = r.top;
+        self.section(r.left, y, w, "GOOGLE GEMİNİ (ASİSTAN & ÇEVİRİ)");
+        y += 24.0;
         self.gfx.text_wrap(
-            "\"Sor\" ve daha iyi çeviri için ücretsiz bir Google Gemini anahtarı gerekir. Anahtar yalnızca bu bilgisayarda saklanır.",
-            rect(r.left + 2.0, y, w - 4.0, 40.0),
-            12.0,
+            "\"Sor\" sekmesi ve Gemini destekli çeviri için ücretsiz API anahtarı girebilirsin. Anahtar yalnızca bu bilgisayarda saklanır.",
+            rect(r.left + 2.0, y, w - 4.0, 38.0),
+            11.5,
             400,
             th.muted(1.0),
             Align::Left,
         );
-        y += 46.0;
+        y += 44.0;
         if self.edits.get(&ID_GEMINI_KEY).map(|e| e.text.is_empty() && !self.cfg.gemini_key.is_empty()).unwrap_or(true) && self.ui.focus != Some(ID_GEMINI_KEY) {
             let k = self.cfg.gemini_key.clone();
             self.edit_mut(ID_GEMINI_KEY, false).set(&k);
@@ -1056,24 +1113,67 @@ impl App {
         if self.button_icon(rect(r.left, y, 200.0, 34.0), Some('\u{E774}'), "Ücretsiz anahtar al", Btn::Normal) {
             crate::platform::open(crate::ai::KEY_PAGE);
         }
-        y + 44.0 - r.top
+        y += 50.0;
+        y += self.set_calendar(r, y);
+        y - r.top
     }
 
     fn set_general(&mut self, r: Rect) -> f32 {
         let w = r.right - r.left;
         let mut y = r.top;
+        let before_cap = self.cfg.hide_in_capture;
+        let before_sp = self.cfg.space_preview;
+        self.section(r.left, y, w, "BAŞLANGIÇ VE SİSTEM");
+        y += 24.0;
         y += self.toggles(
             r,
             y,
             &[
-                ("Windows açılınca başlat", |c| &mut c.start_with_windows),
-                ("Açılışta orta üstte başla", |c| &mut c.start_top_center),
-                ("Bildirim sesi", |c| &mut c.sounds),
-                ("Oyun modunda bildirimleri ertele", |c| &mut c.game_quiet),
-                ("Hava durumu uyarıları", |c| &mut c.weather_alerts),
-                ("Sıcaklık °F olarak", |c| &mut c.temp_f),
+                ("Windows açılınca başlat", "Bilgisayar açıldığında Ada arka planda otomatik başlar.", |c| &mut c.start_with_windows),
+                ("Açılışta orta üstte başla", "Her açılışta adayı ekranın tam orta üst konumuna yerleştirir.", |c| &mut c.start_top_center),
+                ("Explorer'da Space ile hızlı önizleme", "Dosya Gezgini'nde seçili dosyaya Space basınca anında önizleme açar.", |c| &mut c.space_preview),
+                ("Sıcaklık °F olarak", "Hava durumu ve sistem sıcaklıklarını Fahrenhayt biriminde gösterir.", |c| &mut c.temp_f),
             ],
         );
+        if before_sp != self.cfg.space_preview {
+            crate::preview::ENABLED.store(self.cfg.space_preview, std::sync::atomic::Ordering::Relaxed);
+            if self.cfg.space_preview {
+                crate::hooks::start(self.hwnd);
+            }
+        }
+        y += 8.0;
+        self.section(r.left, y, w, "BİLDİRİMLER");
+        y += 24.0;
+        let wn = self.cfg.win_notifs;
+        y += self.toggles(
+            r,
+            y,
+            &[
+                ("Bildirim sesi", "Zamanlayıcı, su hatırlatıcısı ve uyarılar geldiğinde kısa ses çalar.", |c| &mut c.sounds),
+                ("Windows bildirimlerini yansıt", "Windows uygulamalarının bildirimlerini Ada bildirim listesinde gösterir.", |c| &mut c.win_notifs),
+                ("Oyun modunda bildirimleri ertele", "Oyun modu açıkken standart bildirimleri biriktirip çıkınca gösterir.", |c| &mut c.game_quiet),
+                ("Hava durumu uyarıları", "Yağış, fırtına veya ani hava değişimlerinde önceden uyarır.", |c| &mut c.weather_alerts),
+            ],
+        );
+        if !wn && self.cfg.win_notifs {
+            let s = self.shared.clone();
+            std::thread::spawn(move || crate::winnotif::run(s));
+        }
+        y += 8.0;
+        self.section(r.left, y, w, "EKRAN KAYDI VE GİZLİLİK");
+        y += 24.0;
+        y += self.toggles(
+            r,
+            y,
+            &[
+                ("Ekran görüntüsü ve kayıtlarda gizle", "Ekran paylaşımı, kayıt ve ekran görüntülerinde Ada penceresini gizler.", |c| &mut c.hide_in_capture),
+                ("Ekran kaydında sistem sesi", "Ekran kaydı alırken bilgisayarın hoparlör sesini de videoya dahil eder.", |c| &mut c.rec_audio),
+                ("Parola kopyalarını şifreli sakla", "Şifre yöneticisi kopyalarını şifreli tutar; kapalıysa panoda hiç kaydetmez.", |c| &mut c.clip_secret_keep),
+            ],
+        );
+        if before_cap != self.cfg.hide_in_capture {
+            self.apply_capture_affinity();
+        }
         y += 10.0;
         let bw = (w - 16.0) / 3.0;
         if self.button_icon(rect(r.left, y, bw, 36.0), Some('\u{E8A0}'), "Orta üste al", Btn::Normal) {
@@ -1085,7 +1185,7 @@ impl App {
         if self.button_icon(rect(r.left + 2.0 * (bw + 8.0), y, bw, 36.0), Some('\u{E7E8}'), "Çık", Btn::Danger) {
             unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
         }
-        y += 56.0;
+        y += 50.0;
         y += self.set_general_extra(r, y);
         y - r.top
     }

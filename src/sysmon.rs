@@ -64,6 +64,30 @@ fn net_bytes() -> (u64, u64) {
     }
 }
 
+pub fn net_kind() -> u8 {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    unsafe {
+        let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut t).is_err() || t.is_null() {
+            return 0;
+        }
+        let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
+        let mut kind = 0u8;
+        for r in rows {
+            if r.InterfaceAndOperStatusFlags._bitfield & 1 != 0 && r.OperStatus.0 == 1 && r.MediaConnectState.0 == 1 {
+                if r.Type == 6 && !matches!(r.PhysicalMediumType.0, 1 | 9 | 10) {
+                    kind = 2;
+                    break;
+                } else if r.Type == 71 {
+                    kind = 1;
+                }
+            }
+        }
+        FreeMibTable(t as *const _);
+        kind
+    }
+}
+
 struct Pdh {
     query: isize,
     cpu: isize,

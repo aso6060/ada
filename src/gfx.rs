@@ -65,7 +65,9 @@ pub struct Gfx {
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
     brush: ID2D1SolidColorBrush,
+    round_stroke: Option<ID2D1StrokeStyle>,
     formats: HashMap<(u32, u32, Align, Kind), IDWriteTextFormat>,
+    widths: HashMap<(u64, u32, u32), f32>,
     pub wic: Option<IWICImagingFactory>,
     pub px_w: u32,
     pub px_h: u32,
@@ -141,6 +143,8 @@ impl Gfx {
             dcomp.Commit()?;
 
             let brush = dc.CreateSolidColorBrush(&Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
+            let rprops = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() };
+            let round_stroke = { let f: &ID2D1Factory = &factory; f }.CreateStrokeStyle(&rprops, None).ok();
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
             let mut g = Self {
@@ -153,7 +157,9 @@ impl Gfx {
                 _target: target,
                 _visual: visual,
                 brush,
+                round_stroke,
                 formats: HashMap::new(),
+                widths: HashMap::with_capacity(256),
                 wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok(),
                 px_w,
                 px_h,
@@ -336,10 +342,9 @@ impl Gfx {
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
             let _ = sink.Close();
             self.set(c);
-            let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() };
-            match { let f: &ID2D1Factory = &self.factory; f }.CreateStrokeStyle(&props, None) {
-                Ok(style) => self.dc.DrawGeometry(&geo, &self.brush, w, &style),
-                Err(_) => self.dc.DrawGeometry(&geo, &self.brush, w, None),
+            match &self.round_stroke {
+                Some(style) => self.dc.DrawGeometry(&geo, &self.brush, w, style),
+                None => self.dc.DrawGeometry(&geo, &self.brush, w, None),
             }
         }
     }
@@ -421,9 +426,16 @@ impl Gfx {
     }
 
     pub fn icon(&mut self, glyph: char, r: Rect, size: f32, c: Color) {
-        let mut b = [0u8; 4];
-        let s = glyph.encode_utf8(&mut b).to_string();
-        self.text_impl(&s, r, size, 400, c, Align::Center, Kind::Icon)
+        if r.right <= r.left {
+            return;
+        }
+        let Some(f) = self.format(size, 400, Align::Center, Kind::Icon) else { return };
+        let mut buf = [0u16; 2];
+        let wide = glyph.encode_utf16(&mut buf);
+        self.set(c);
+        unsafe {
+            self.dc.DrawText(wide, &f, &r, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
     }
 
     pub fn symbol(&mut self, s: &str, r: Rect, size: f32, c: Color) {
@@ -439,15 +451,27 @@ impl Gfx {
             return;
         }
         let Some(f) = self.format(size, weight, align, kind) else { return };
-        let wide: Vec<u16> = s.encode_utf16().collect();
         self.set(c);
         let opts = if kind == Kind::Emoji {
             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP
         } else {
             D2D1_DRAW_TEXT_OPTIONS_CLIP
         };
-        unsafe {
-            self.dc.DrawText(&wide, &f, &r, &self.brush, opts, DWRITE_MEASURING_MODE_NATURAL);
+        if s.len() <= 128 {
+            let mut buf = [0u16; 128];
+            let mut n = 0usize;
+            for u in s.encode_utf16() {
+                buf[n] = u;
+                n += 1;
+            }
+            unsafe {
+                self.dc.DrawText(&buf[..n], &f, &r, &self.brush, opts, DWRITE_MEASURING_MODE_NATURAL);
+            }
+        } else {
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            unsafe {
+                self.dc.DrawText(&wide, &f, &r, &self.brush, opts, DWRITE_MEASURING_MODE_NATURAL);
+            }
         }
     }
 
@@ -457,12 +481,29 @@ impl Gfx {
     }
 
     pub fn measure_raw(&mut self, s: &str, size: f32, weight: u32) -> f32 {
+        if s.is_empty() {
+            return 0.0;
+        }
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in s.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let key = (h, (size * 10.0) as u32, weight);
+        if let Some(&w) = self.widths.get(&key) {
+            return w;
+        }
         let Some(l) = self.layout(s, 4000.0, size, weight, false) else { return 0.0 };
-        unsafe {
+        let w = unsafe {
             let mut m = DWRITE_TEXT_METRICS::default();
             let _ = l.GetMetrics(&mut m);
             m.widthIncludingTrailingWhitespace
+        };
+        if self.widths.len() >= 512 {
+            self.widths.clear();
         }
+        self.widths.insert(key, w);
+        w
     }
 
     pub fn layout(&mut self, s: &str, w: f32, size: f32, weight: u32, wrap: bool) -> Option<IDWriteTextLayout> {
@@ -525,6 +566,12 @@ impl Gfx {
     pub fn bitmap_from_file(&self, path: &str, max: u32) -> Option<(ID2D1Bitmap, u32, u32)> {
         let (w, h, px) = crate::img::decode_file(self.wic.as_ref()?, path, max)?;
         Some((self.make_bitmap(w, h, &px)?, w, h))
+    }
+
+    pub fn image(&self, bmp: &ID2D1Bitmap, r: Rect) {
+        unsafe {
+            self.dc.DrawBitmap(bmp, Some(&r), self.alpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+        }
     }
 
     pub fn image_rr(&self, bmp: &ID2D1Bitmap, r: Rect, radius: f32) {

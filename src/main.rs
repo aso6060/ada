@@ -15,7 +15,6 @@ mod dockpop;
 mod extras;
 mod fences;
 mod marquee;
-mod fps;
 mod ics;
 mod gfx;
 mod hooks;
@@ -44,6 +43,7 @@ mod text;
 mod theme;
 mod tools;
 mod ui;
+mod water;
 mod weather;
 mod web;
 mod widgets;
@@ -286,41 +286,6 @@ fn main() -> Result<()> {
         }
 
         let app = app::App::new(hwnd, shared, tx, qtx, cfg)?;
-        let mut app = app;
-        if let Ok(k) = std::env::var("ADA_DEMO") {
-            let (k, sub) = k.split_once(':').map(|(a, b)| (a.to_string(), b.parse::<u8>().ok())).unwrap_or((k.clone(), None));
-            if let Some(t) = app::Tab::from_key(&k) {
-                if let Some(s) = sub {
-                    match t {
-                        app::Tab::Media => app.cfg.media_mode = s,
-                        app::Tab::Settings => app.cfg.settings_sub = s,
-                        app::Tab::Assist => app.cfg.ai_mode = s,
-                        _ => {}
-                    }
-                }
-                app.set_tab(t);
-                app.set_expanded(true);
-                app.pinned = true;
-            } else {
-                app.dnd_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(600));
-                match k.as_str() {
-                    "charge" => app.charging = Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
-                    "caps" => app.flash = Some(("Caps Lock açık".into(), '\u{E765}', std::time::Instant::now() + std::time::Duration::from_secs(60))),
-                    "notch" => {
-                        app.cfg.notch = true;
-                        app.center_top();
-                    }
-                    "web" => {
-                        app.cfg.web_service = "YouTube Music".into();
-                        app.cfg.media_mode = 1;
-                        app.set_tab(app::Tab::Media);
-                        app.set_expanded(true);
-                        app.pinned = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
         let frame_wait = app.gfx.frame_wait;
         APP.with(|a| *a.borrow_mut() = Some(app));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -383,7 +348,6 @@ fn main() -> Result<()> {
 }
 
 fn shutdown() -> Result<()> {
-    fps::stop();
     dock::shutdown();
     web::shutdown();
     APP.with(|a| {

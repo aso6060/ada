@@ -28,6 +28,9 @@ pub struct Ui {
     pub caret_on: bool,
     pub tooltip: Option<(String, Rect)>,
     pub scroll_offs: Vec<f32>,
+    pub sb_grab: Option<f32>,
+    pub text_press: Option<(u32, (f32, f32), bool)>,
+    pub text_dbl: Option<(u32, (f32, f32))>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -138,15 +141,24 @@ impl App {
         self.button_icon(r, Some(icon), "", style)
     }
 
-    pub fn toggle_row(&mut self, r: Rect, label: &str, on: bool) -> bool {
+    pub fn toggle_row(&mut self, r: Rect, label: &str, desc: &str, on: bool) -> bool {
         let hov = self.mouse_in(r);
         let th = self.th;
-        self.gfx.fill_rr(r, 10.0, th.ov(if hov { 0.1 } else { 0.05 }));
+        self.gfx.fill_rr(r, 11.0, th.ov(if hov { 0.1 } else { 0.05 }));
         let h = r.bottom - r.top;
-        self.gfx.text(label, rect(r.left + 12.0, r.top, r.right - r.left - 62.0, h), 12.0, 500, th.text(0.92), Align::Left);
+        let tw = r.right - r.left - 62.0;
+        if desc.is_empty() {
+            self.gfx.text(label, rect(r.left + 12.0, r.top, tw, h), 12.0, 550, th.text(0.94), Align::Left);
+        } else {
+            self.gfx.text(label, rect(r.left + 12.0, r.top + 6.0, tw, 18.0), 12.0, 600, th.text(0.95), Align::Left);
+            self.gfx.text(desc, rect(r.left + 12.0, r.top + 25.0, tw, 16.0), 10.5, 400, th.muted(0.88), Align::Left);
+        }
         let sw = rect(r.right - 46.0, r.top + h / 2.0 - 9.0, 34.0, 18.0);
         self.switch(sw, on);
         self.hot(r, 0, HotKind::Button);
+        if !desc.is_empty() {
+            self.tip(r, desc);
+        }
         self.take_click(r)
     }
 
@@ -227,16 +239,22 @@ impl App {
                 }
             }
         }
-        let inner = Rect { left: r.left + 11.0, top: r.top + if multiline { 8.0 } else { 0.0 }, right: r.right - 11.0, bottom: r.bottom - if multiline { 8.0 } else { 0.0 } };
-        let iw = inner.right - inner.left;
-        let ih = inner.bottom - inner.top;
+        let inner = Rect {
+            left: r.left + 11.0,
+            top: r.top + if multiline { 8.0 } else { 0.0 },
+            right: r.right - if multiline { 16.0 } else { 11.0 },
+            bottom: r.bottom - if multiline { 8.0 } else { 0.0 },
+        };
+        let iw = (inner.right - inner.left).max(1.0);
+        let ih = (inner.bottom - inner.top).max(1.0);
 
         let buf = self.edits.entry(id).or_insert_with(|| TextBuf::new(multiline));
         buf.multiline = multiline;
         let shown: String = if password { "•".repeat(buf.text.chars().count()) } else { buf.text.clone() };
         let caret_b = if password { buf.text[..buf.caret].chars().count() * "•".len() } else { buf.caret };
-        let anchor_b = buf.anchor.map(|a| if password { buf.text[..a].chars().count() * "•".len() } else { a });
+        let mut anchor_b = buf.anchor.map(|a| if password { buf.text[..a].chars().count() * "•".len() } else { a });
         let vmove = std::mem::take(&mut buf.vmove);
+        let mut follow = std::mem::take(&mut buf.follow);
         let changed = buf.take_changed();
         let submitted = buf.take_submit();
         let mut scroll = buf.scroll;
@@ -255,51 +273,166 @@ impl App {
             }
             s.len()
         };
+        let to_real = |text: &str, shown: &str, b: usize| -> usize {
+            if password {
+                let n = shown[..b.min(shown.len())].chars().count();
+                text.char_indices().nth(n).map(|(i, _)| i).unwrap_or(text.len())
+            } else {
+                b.min(text.len())
+            }
+        };
         let line_h = size * 1.33;
         let y_text = if multiline { inner.top } else { inner.top + (ih - line_h) / 2.0 };
+        let drag_id = 0x6000_0000 | id;
+        let dragging = self.ui.active == Some(drag_id);
+        let press_ev = if self.ui.text_press.is_some_and(|(tid, _, _)| tid == id) { self.ui.text_press.take() } else { None };
+        let dbl_ev = if self.ui.text_dbl.is_some_and(|(tid, _)| tid == id) { self.ui.text_dbl.take() } else { None };
+
         let mut caret_b2 = caret_b;
-        if let Some(p) = click_local {
+        let mut anchor_new: Option<Option<usize>> = None;
+
+        if let Some((_, p)) = dbl_ev {
+            let lx = p.0 - inner.left + if multiline { 0.0 } else { scroll };
+            let ly = p.1 - y_text + if multiline { scroll } else { 0.0 };
+            let pos = from16(&shown, self.gfx.hit_at(&layout, lx, ly));
+            let is_w = |c: char| c.is_alphanumeric() || c == '_';
+            let mut a = pos;
+            for (i, c) in shown[..pos].char_indices().rev() {
+                if !is_w(c) {
+                    break;
+                }
+                a = i;
+            }
+            let mut e = pos;
+            for (i, c) in shown[pos..].char_indices() {
+                if !is_w(c) {
+                    break;
+                }
+                e = pos + i + c.len_utf8();
+            }
+            if a == e && pos < shown.len() {
+                if let Some(c) = shown[pos..].chars().next() {
+                    e = pos + c.len_utf8();
+                }
+            }
+            caret_b2 = e;
+            anchor_b = Some(a);
+            anchor_new = Some(Some(a));
+            self.ui.caret_on = true;
+        } else if let Some((_, p, shift)) = press_ev {
+            let lx = p.0 - inner.left + if multiline { 0.0 } else { scroll };
+            let ly = p.1 - y_text + if multiline { scroll } else { 0.0 };
+            let pos = from16(&shown, self.gfx.hit_at(&layout, lx, ly));
+            caret_b2 = pos;
+            if shift {
+                let a = anchor_b.unwrap_or(caret_b);
+                anchor_b = Some(a);
+                anchor_new = Some(Some(a));
+            } else {
+                anchor_b = Some(pos);
+                anchor_new = Some(Some(pos));
+            }
+            self.ui.caret_on = true;
+        } else if dragging && self.ui.down {
+            if let Some(m) = self.ui.mouse {
+                if multiline {
+                    if m.1 < inner.top {
+                        scroll = (scroll - (inner.top - m.1).min(24.0) * 0.5).max(0.0);
+                        self.set_continuous();
+                    } else if m.1 > inner.bottom {
+                        scroll += (m.1 - inner.bottom).min(24.0) * 0.5;
+                        self.set_continuous();
+                    }
+                } else if m.0 < inner.left {
+                    scroll = (scroll - (inner.left - m.0).min(24.0) * 0.5).max(0.0);
+                    self.set_continuous();
+                } else if m.0 > inner.right {
+                    scroll += (m.0 - inner.right).min(24.0) * 0.5;
+                    self.set_continuous();
+                }
+                let lx = m.0 - inner.left + if multiline { 0.0 } else { scroll };
+                let ly = m.1 - y_text + if multiline { scroll } else { 0.0 };
+                let pos = from16(&shown, self.gfx.hit_at(&layout, lx, ly));
+                if pos != caret_b2 {
+                    caret_b2 = pos;
+                    self.ui.caret_on = true;
+                }
+                if anchor_b.is_none() {
+                    anchor_b = Some(caret_b);
+                    anchor_new = Some(Some(caret_b));
+                }
+            }
+        } else if let Some(p) = click_local {
             let lx = p.0 - inner.left + if multiline { 0.0 } else { scroll };
             let ly = p.1 - y_text + if multiline { scroll } else { 0.0 };
             let p16 = self.gfx.hit_at(&layout, lx, ly);
             caret_b2 = from16(&shown, p16);
+            anchor_b = None;
+            anchor_new = Some(None);
         }
         if vmove != 0 {
             let (cx, cy, ch) = self.gfx.caret_at(&layout, to16(&shown, caret_b2));
             let p16 = self.gfx.hit_at(&layout, cx, cy + ch / 2.0 + vmove as f32 * ch);
             caret_b2 = from16(&shown, p16);
+            follow = true;
         }
-        if caret_b2 != caret_b {
+        if caret_b2 != caret_b || anchor_new.is_some() {
             let buf = self.edits.get_mut(&id).unwrap();
-            let real = if password {
-                let n = shown[..caret_b2].chars().count();
-                buf.text.char_indices().nth(n).map(|(i, _)| i).unwrap_or(buf.text.len())
-            } else {
-                caret_b2
-            };
-            if click_local.is_some() {
-                buf.anchor = None;
+            if let Some(an) = anchor_new {
+                buf.anchor = an.map(|b| to_real(&buf.text, &shown, b));
             }
-            buf.caret = real;
+            buf.caret = to_real(&buf.text, &shown, caret_b2);
         }
         let (cx, cy, ch) = self.gfx.caret_at(&layout, to16(&shown, caret_b2));
         let ch = if ch > 0.0 { ch } else { line_h };
+        let mut ml_max = 0.0f32;
+        let mut ml_total = 0.0f32;
         if multiline {
-            let total = self.gfx.layout_height(&layout);
-            if focused {
+            ml_total = self.gfx.layout_height(&layout) + 6.0;
+            ml_max = (ml_total - ih).max(0.0);
+            if focused && follow {
                 if cy - scroll < 0.0 {
                     scroll = cy;
                 } else if cy + ch - scroll > ih {
                     scroll = cy + ch - ih;
                 }
             }
-            scroll = scroll.clamp(0.0, (total - ih).max(0.0));
             if let Some((p, d)) = self.ui.wheel {
                 if contains(r, p) {
                     self.ui.wheel = None;
-                    scroll = (scroll - d * 40.0).clamp(0.0, (total - ih).max(0.0));
+                    scroll -= d * 48.0;
                     self.request();
                 }
+            }
+            scroll = scroll.clamp(0.0, ml_max);
+            if ml_max > 0.5 {
+                let sb_id = 0x5800_0000 | id;
+                let vh = r.bottom - r.top - 8.0;
+                let top = r.top + 4.0;
+                let th_h = (vh * ih / ml_total).clamp(28.0, (vh - 6.0).max(28.0));
+                let span = (vh - th_h).max(1.0);
+                let ty = top + span * (scroll / ml_max);
+                let track_hit = rect(r.right - 12.0, top, 12.0, vh);
+                let active = self.ui.active == Some(sb_id);
+                if active {
+                    if let Some(m) = self.ui.mouse {
+                        let old = scroll;
+                        let grab = *self.ui.sb_grab.get_or_insert_with(|| {
+                            let py = self.ui.press.map(|p| p.1).unwrap_or(m.1);
+                            if py >= ty && py <= ty + th_h { py - ty } else { th_h * 0.5 }
+                        });
+                        scroll = (((m.1 - top - grab) / span).clamp(0.0, 1.0)) * ml_max;
+                        if (scroll - old).abs() > 0.1 {
+                            self.request();
+                        }
+                    }
+                } else if self.take_click(track_hit) {
+                    if let Some(m) = self.ui.mouse {
+                        scroll = (((m.1 - top - th_h * 0.5) / span).clamp(0.0, 1.0)) * ml_max;
+                        self.request();
+                    }
+                }
+                self.hot(track_hit, sb_id, HotKind::Slider);
             }
         } else if focused {
             if cx - scroll > iw - 2.0 {
@@ -343,6 +476,24 @@ impl App {
             self.gfx.fill_rect(rect(ox + cx, oy + cy, 1.5, ch), th.acc(1.0));
         }
         self.gfx.unclip();
+        if multiline && ml_max > 0.5 {
+            let sb_id = 0x5800_0000 | id;
+            let vh = r.bottom - r.top - 8.0;
+            let top = r.top + 4.0;
+            let th_h = (vh * ih / ml_total).clamp(28.0, (vh - 6.0).max(28.0));
+            let span = (vh - th_h).max(1.0);
+            let ty = top + span * (scroll / ml_max);
+            let track_hit = rect(r.right - 12.0, top, 12.0, vh);
+            let active = self.ui.active == Some(sb_id);
+            let hov = self.mouse_in(track_hit) || active;
+            if hov {
+                self.gfx.fill_rr(rect(r.right - 8.0, top, 6.0, vh), 3.0, th.ov(0.08));
+            }
+            let bw = if hov { 6.0 } else { 4.5 };
+            let bx = r.right - bw - 2.0;
+            let col = if active { th.acc(0.90) } else if hov { th.ov(0.55) } else { th.ov(0.32) };
+            self.gfx.fill_rr(rect(bx, ty, bw, th_h), bw * 0.5, col);
+        }
         (submitted, changed)
     }
 
@@ -381,12 +532,47 @@ impl App {
         } else if pos != target {
             self.scrolls.insert(id, (target, target));
         }
-        if max > 0.0 {
-            let th_h = (vh * vh / content_h).max(24.0);
-            let pos = self.scrolls[&id].0;
-            let ty = r.top + (vh - th_h) * (pos / max);
-            let c = self.th.ov(0.25);
-            self.gfx.fill_rr(rect(r.right - 4.0, ty, 3.0, th_h), 1.5, c);
+        if max > 0.5 {
+            let sb_id = 0x5000_0000 | id;
+            let th_h = (vh * vh / content_h).clamp(28.0, (vh - 8.0).max(28.0));
+            let span = (vh - th_h).max(1.0);
+            let mut pos = self.scrolls[&id].0;
+            let old_pos = pos;
+            let ty = r.top + span * (pos / max);
+            let track_hit = rect(r.right - 12.0, r.top, 12.0, vh);
+            let active = self.ui.active == Some(sb_id);
+            let hov = self.mouse_in(track_hit) || active;
+            if active {
+                if let Some(m) = self.ui.mouse {
+                    let grab = *self.ui.sb_grab.get_or_insert_with(|| {
+                        let py = self.ui.press.map(|p| p.1).unwrap_or(m.1);
+                        if py >= ty && py <= ty + th_h { py - ty } else { th_h * 0.5 }
+                    });
+                    let frac = ((m.1 - r.top - grab) / span).clamp(0.0, 1.0);
+                    pos = frac * max;
+                    self.scrolls.insert(id, (pos, pos));
+                    if (pos - old_pos).abs() > 0.1 {
+                        self.request();
+                    }
+                }
+            } else if self.take_click(track_hit) {
+                if let Some(m) = self.ui.mouse {
+                    let frac = ((m.1 - r.top - th_h * 0.5) / span).clamp(0.0, 1.0);
+                    if let Some(e) = self.scrolls.get_mut(&id) {
+                        e.1 = frac * max;
+                    }
+                    self.set_continuous();
+                }
+            }
+            self.hot(track_hit, sb_id, HotKind::Slider);
+            let ty = r.top + span * (pos / max);
+            if hov {
+                self.gfx.fill_rr(rect(r.right - 8.0, r.top + 2.0, 6.0, vh - 4.0), 3.0, self.th.ov(0.08));
+            }
+            let bw = if hov { 6.0 } else { 4.5 };
+            let bx = r.right - bw - 2.0;
+            let col = if active { self.th.acc(0.90) } else if hov { self.th.ov(0.55) } else { self.th.ov(0.32) };
+            self.gfx.fill_rr(rect(bx, ty, bw, th_h), bw * 0.5, col);
         }
     }
 
@@ -441,9 +627,56 @@ impl App {
         if glyph == '\0' {
             let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
             self.ball(cx, cy, size * 0.48, c);
+        } else if glyph == '\x01' {
+            let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+            self.water_drop(cx, cy, size * 0.50, c);
         } else {
             self.gfx.icon(glyph, r, size, c);
         }
+    }
+
+    pub fn water_drop(&mut self, cx: f32, cy: f32, rad: f32, c: Color) {
+        use std::f32::consts::PI;
+        let tip = (cx, cy - rad * 1.08);
+        let by = cy + rad * 0.28;
+        let br = rad * 0.72;
+        let mut pts = Vec::with_capacity(28);
+        pts.push(tip);
+        let steps_side = 6usize;
+        for i in 1..=steps_side {
+            let t = i as f32 / steps_side as f32;
+            let u = 1.0 - t;
+            let p1 = (cx + br * 0.35, cy - rad * 0.45);
+            let p2 = (cx + br, by - br * 0.25);
+            let p3 = (cx + br, by);
+            let x = u * u * u * tip.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0;
+            let y = u * u * u * tip.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1;
+            pts.push((x, y));
+        }
+        let steps_arc = 12usize;
+        for i in 1..steps_arc {
+            let a = (i as f32 / steps_arc as f32) * PI;
+            pts.push((cx + br * a.cos(), by + br * a.sin()));
+        }
+        for i in 0..steps_side {
+            let t = i as f32 / steps_side as f32;
+            let u = 1.0 - t;
+            let p0 = (cx - br, by);
+            let p1 = (cx - br, by - br * 0.25);
+            let p2 = (cx - br * 0.35, cy - rad * 0.45);
+            let x = u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * tip.0;
+            let y = u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * tip.1;
+            pts.push((x, y));
+        }
+        self.gfx.polygon(&pts, c);
+        let hi_c = if self.th.t.dark { rgba([0.08, 0.14, 0.22], 0.45 * c.a) } else { rgba([1.0; 3], 0.55 * c.a) };
+        let hi: Vec<(f32, f32)> = (0..=5)
+            .map(|i| {
+                let a = PI * (0.62 + i as f32 * 0.065);
+                (cx + br * 0.52 * a.cos(), by + br * 0.52 * a.sin())
+            })
+            .collect();
+        self.gfx.polyline(&hi, hi_c, (rad * 0.16).max(1.1));
     }
 
     pub fn ball(&mut self, cx: f32, cy: f32, rad: f32, c: Color) {

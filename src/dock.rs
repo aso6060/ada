@@ -11,6 +11,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::PropertiesSystem::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -50,6 +51,7 @@ struct Item {
     pinned: bool,
     active: bool,
     badge: u32,
+    win_icon_first: bool,
 }
 
 struct Dock {
@@ -74,6 +76,8 @@ struct Dock {
     thumb: Option<Thumb>,
     hover_item: Option<usize>,
     appbar: bool,
+    appbar_key: Option<(u8, bool, i32, RECT)>,
+    cell: f32,
     hv: HashMap<String, f32>,
     bub_pos: f32,
     bub_a: f32,
@@ -186,8 +190,27 @@ fn cloaked(h: HWND) -> bool {
     unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as _, 4).is_ok() && v != 0 }
 }
 
-fn app_windows(own: HWND) -> Vec<(HWND, String)> {
-    struct Ctx(Vec<(HWND, String)>, HWND);
+struct WinEntry {
+    hwnd: HWND,
+    key: String,
+    path: String,
+    name: String,
+    win_icon_first: bool,
+}
+
+fn win_prop_str(h: HWND, pid: u32) -> Option<String> {
+    const FMTID: GUID = GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3);
+    unsafe {
+        let ps: IPropertyStore = SHGetPropertyStoreForWindow(h).ok()?;
+        let pk = PROPERTYKEY { fmtid: FMTID, pid };
+        let pv = ps.GetValue(&pk).ok()?;
+        let s = pv.to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+fn app_windows(own: HWND) -> Vec<WinEntry> {
+    struct Ctx(Vec<WinEntry>, HWND);
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
         let c = &mut *(lp.0 as *mut Ctx);
         if h == c.1 || !IsWindowVisible(h).as_bool() || GetWindowTextLengthW(h) == 0 || cloaked(h) {
@@ -206,13 +229,47 @@ fn app_windows(own: HWND) -> Vec<(HWND, String)> {
         if pid == GetCurrentProcessId() {
             return TRUE;
         }
+        let mut cls = [0u16; 64];
+        let cn = GetClassNameW(h, &mut cls) as usize;
+        if matches!(String::from_utf16_lossy(&cls[..cn]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return TRUE;
+        }
         if let Some(p) = exe_path(pid) {
             let low = p.to_lowercase();
             if low.ends_with("\\applicationframehost.exe") {
-                c.0.push((h, format!("uwp:{}", title(h))));
+                let t = title(h);
+                let aumid = win_prop_str(h, 5);
+                let key = aumid
+                    .as_deref()
+                    .map(|a| format!("uwp:{}", a.to_lowercase()))
+                    .unwrap_or_else(|| format!("uwp:{}", t.to_lowercase()));
+                let name = t.rsplit(" - ").next().unwrap_or(&t).to_string();
+                c.0.push(WinEntry { hwnd: h, key, path: format!("uwp:{t}"), name, win_icon_first: true });
             } else if !low.ends_with("\\textinputhost.exe") && !low.ends_with("\\shellexperiencehost.exe") {
-                c.0.push((h, p));
+                let aumid = win_prop_str(h, 5);
+                if let Some(a) = aumid.filter(|a| a.to_lowercase().contains("._crx_")) {
+                    let t = title(h);
+                    let disp = win_prop_str(h, 4).filter(|d| !d.starts_with('@')).unwrap_or_else(|| t.clone());
+                    c.0.push(WinEntry {
+                        hwnd: h,
+                        key: format!("pwa:{}", a.to_lowercase()),
+                        path: format!("pwa:{a}"),
+                        name: disp,
+                        win_icon_first: true,
+                    });
+                } else {
+                    c.0.push(WinEntry { hwnd: h, key: low, name: display_name(&p), path: p, win_icon_first: false });
+                }
             }
+        } else {
+            let t = title(h);
+            c.0.push(WinEntry {
+                hwnd: h,
+                key: format!("pid:{pid}"),
+                path: format!("pid:{pid}"),
+                name: t,
+                win_icon_first: true,
+            });
         }
         TRUE
     }
@@ -274,11 +331,39 @@ fn icon_pixels(icon: HICON, sz: i32) -> Option<Vec<u8>> {
     }
 }
 
+fn window_icon(w: HWND) -> HICON {
+    unsafe {
+        for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+            let mut r = 0usize;
+            let _ = SendMessageTimeoutW(w, WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_ABORTIFHUNG, 50, Some(&mut r));
+            if r != 0 {
+                return HICON(r as _);
+            }
+        }
+        let r = GetClassLongPtrW(w, GCLP_HICON);
+        if r != 0 {
+            return HICON(r as _);
+        }
+        let r = GetClassLongPtrW(w, GCLP_HICONSM);
+        if r != 0 {
+            return HICON(r as _);
+        }
+        HICON::default()
+    }
+}
+
 fn load_icon(gfx: &Gfx, it: &Item) -> Option<ID2D1Bitmap> {
     let sz = 64;
     unsafe {
         let mut icon = HICON::default();
-        if !it.path.starts_with("uwp:") {
+        let mut owned = false;
+        if it.win_icon_first {
+            if let Some(w) = it.wins.first() {
+                icon = window_icon(*w);
+            }
+        }
+        let is_real = !it.path.starts_with("uwp:") && !it.path.starts_with("pwa:") && !it.path.starts_with("pid:");
+        if icon.is_invalid() && is_real {
             let mut ic = [HICON::default()];
             let p: Vec<u16> = it.path.encode_utf16().chain(std::iter::once(0)).collect();
             let mut name = [0u16; 260];
@@ -286,17 +371,12 @@ fn load_icon(gfx: &Gfx, it: &Item) -> Option<ID2D1Bitmap> {
             name[..n].copy_from_slice(&p[..n]);
             if PrivateExtractIconsW(&name, 0, sz, sz, Some(&mut ic), None, 0) > 0 && !ic[0].is_invalid() {
                 icon = ic[0];
+                owned = true;
             }
         }
-        let owned = !icon.is_invalid();
-        if icon.is_invalid() {
+        if icon.is_invalid() && !it.win_icon_first {
             if let Some(w) = it.wins.first() {
-                let mut r = 0usize;
-                let _ = SendMessageTimeoutW(*w, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 50, Some(&mut r));
-                if r == 0 {
-                    r = GetClassLongPtrW(*w, GCLP_HICON);
-                }
-                icon = HICON(r as _);
+                icon = window_icon(*w);
             }
         }
         if icon.is_invalid() {
@@ -328,7 +408,7 @@ fn activate(h: HWND) {
 }
 
 fn launch(path: &str, args: Option<&str>) {
-    if path.starts_with("uwp:") {
+    if path.starts_with("uwp:") || path.starts_with("pwa:") || path.starts_with("pid:") {
         return;
     }
     unsafe {
@@ -464,6 +544,8 @@ pub fn sync(shared: &Arc<Shared>, on: bool, o: Opts, pins: Vec<String>) {
             thumb: None,
             hover_item: None,
             appbar: false,
+            appbar_key: None,
+            cell: Dock::CELL,
             hv: HashMap::new(),
             bub_pos: 0.0,
             bub_a: 0.0,
@@ -474,7 +556,7 @@ pub fn sync(shared: &Arc<Shared>, on: bool, o: Opts, pins: Vec<String>) {
         dk.layout();
         dk.refresh();
         unsafe {
-            let _ = SetTimer(h, T_POLL, 700, None);
+            let _ = SetTimer(h, T_POLL, 350, None);
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         }
         *d = Some(dk);
@@ -606,15 +688,48 @@ impl Dock {
         let pins = PINS.lock().unwrap().clone();
         let wins = app_windows(self.hwnd);
         let fg = unsafe { GetForegroundWindow() };
-        let mut items: Vec<Item> = pins
-            .iter()
-            .map(|p| Item { key: p.to_lowercase(), path: p.clone(), name: display_name(p), wins: Vec::new(), pinned: true, active: false, badge: 0 })
-            .collect();
-        for (h, p) in wins {
+
+        let mut open_order: Vec<String> = Vec::new();
+        let mut open_map: HashMap<String, (String, String, bool, Vec<HWND>)> = HashMap::new();
+        for w in wins {
+            if let Some(entry) = open_map.get_mut(&w.key) {
+                entry.3.push(w.hwnd);
+            } else {
+                open_order.push(w.key.clone());
+                open_map.insert(w.key, (w.path, w.name, w.win_icon_first, vec![w.hwnd]));
+            }
+        }
+
+        let prev_wins = |key: &str, current: Vec<HWND>| -> Vec<HWND> {
+            let mut ordered: Vec<HWND> = self
+                .items
+                .iter()
+                .find(|x| x.key == key)
+                .map(|old| old.wins.iter().copied().filter(|w| current.contains(w)).collect())
+                .unwrap_or_default();
+            for w in current {
+                if !ordered.contains(&w) {
+                    ordered.push(w);
+                }
+            }
+            ordered
+        };
+
+        let mut items: Vec<Item> = Vec::new();
+        for p in &pins {
             let key = p.to_lowercase();
-            match items.iter_mut().find(|i| i.key == key) {
-                Some(i) => i.wins.push(h),
-                None => items.push(Item { key, name: display_name(&p), path: p, wins: vec![h], pinned: false, active: false, badge: 0 }),
+            let wlist = open_map.remove(&key).map(|(_, _, _, ws)| prev_wins(&key, ws)).unwrap_or_default();
+            items.push(Item { key, path: p.clone(), name: display_name(p), wins: wlist, pinned: true, active: false, badge: 0, win_icon_first: false });
+        }
+        for old in &self.items {
+            if let Some((p, name, wif, ws)) = open_map.remove(&old.key) {
+                let wlist = prev_wins(&old.key, ws);
+                items.push(Item { key: old.key.clone(), name, path: p, wins: wlist, pinned: false, active: false, badge: 0, win_icon_first: wif });
+            }
+        }
+        for key in open_order {
+            if let Some((p, name, wif, ws)) = open_map.remove(&key) {
+                items.push(Item { key, name, path: p, wins: ws, pinned: false, active: false, badge: 0, win_icon_first: wif });
             }
         }
         let notes = self.shared.winnotif.lock().unwrap().list.clone();
@@ -626,14 +741,26 @@ impl Dock {
                 it.badge = notes.iter().filter(|n| n.time > seen && (n.aumid.to_lowercase().contains(&stem) || n.app.to_lowercase() == it.name.to_lowercase())).count() as u32;
             }
         }
-        let changed = items.len() != self.items.len()
+        let mut changed = items.len() != self.items.len()
             || items.iter().zip(&self.items).any(|(a, b)| a.key != b.key || a.wins.len() != b.wins.len() || a.active != b.active || a.badge != b.badge || a.pinned != b.pinned);
         self.items = items;
         for it in self.items.clone() {
-            if !self.icons.contains_key(&it.key) {
+            let need = match self.icons.get(&it.key) {
+                None => true,
+                Some(None) => it.win_icon_first,
+                Some(Some(_)) => false,
+            };
+            if need {
                 let b = load_icon(&self.gfx, &it);
+                if b.is_some() {
+                    changed = true;
+                }
                 self.icons.insert(it.key.clone(), b);
             }
+        }
+        if self.hover_item.is_some_and(|i| i >= self.items.len()) {
+            self.hover_item = None;
+            self.close_thumb();
         }
         if changed {
             self.layout();
@@ -661,15 +788,27 @@ impl Dock {
         let (mon, s) = self.monitor();
         let s = s * self.o.size.clamp(0.5, 1.3);
         self.scale = s;
-        let n = self.items.len() as f32;
-        let extra = Self::CELL + 10.0;
-        let len = (n * Self::CELL + extra + 16.0).max(200.0);
         let gap = if self.o.float { 8.0 } else { 0.0 };
+        let (mw, mh) = (mon.right - mon.left, mon.bottom - mon.top);
+        let max_len = ((if self.vertical() { mh } else { mw }) as f32 / s - gap * 2.0 - 16.0).max(Self::CELL + 20.0);
+        let n = self.items.len();
+        let (cell, len) = if n == 0 {
+            (Self::CELL, Self::CELL + 20.0)
+        } else {
+            let total_slots = (n + 1) as f32;
+            let raw = 28.0 + total_slots * Self::CELL;
+            if raw <= max_len {
+                (Self::CELL, raw)
+            } else {
+                let c = ((max_len - 28.0) / total_slots).clamp(28.0, Self::CELL);
+                (c, (28.0 + total_slots * c).min(max_len))
+            }
+        };
+        self.cell = cell;
         let (w, h) = if self.vertical() { (Self::THICK, len) } else { (len, Self::THICK) };
         self.size = (w, h);
         let (pw, ph) = ((w * s).ceil() as i32, (h * s).ceil() as i32);
         let g = (gap * s) as i32;
-        let (mw, mh) = (mon.right - mon.left, mon.bottom - mon.top);
         let (x, y) = match self.o.pos {
             1 => (mon.left + (mw - pw) / 2, mon.top + g),
             2 => (mon.left + g, mon.top + (mh - ph) / 2),
@@ -680,9 +819,14 @@ impl Dock {
         let _ = self.gfx.resize(pw as u32, ph as u32, 96.0 * s);
         self.place();
         if self.o.autohide == 0 {
-            self.appbar_set(mon);
+            let key = (self.o.pos, self.o.float, (s * 100.0).round() as i32, mon);
+            if !self.appbar || self.appbar_key != Some(key) {
+                self.appbar_set(mon);
+                self.appbar_key = Some(key);
+            }
         } else {
             self.appbar_remove();
+            self.appbar_key = None;
         }
     }
 
@@ -824,7 +968,7 @@ impl Dock {
         g.fill_rr(body, rad, rgba(bg, o.alpha));
         g.fill_rr_grad(body, rad, rgba([1.0; 3], 0.10), rgba([1.0; 3], 0.02));
         g.stroke_rr(inset(body, 0.5), rad, rgba([1.0; 3], 0.22), 1.0);
-        let cell = Self::CELL;
+        let cell = self.cell;
         let mut pos = 10.0f32;
         let slot = |p: f32| if vert { rect((w - cell) / 2.0, p, cell, cell) } else { rect(p, (h - cell) / 2.0, cell, cell) };
         let sr = slot(pos);
@@ -835,7 +979,7 @@ impl Dock {
         }
         {
             let (cx, cy) = ((sr.left + sr.right) / 2.0, (sr.top + sr.bottom) / 2.0);
-            let q = 8.5 + 1.0 * sh;
+            let q = (cell * 0.17).min(8.5) + 1.0 * sh;
             let gp = 1.6;
             for (dx, dy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
                 let x = if dx < 0.0 { cx - gp / 2.0 - q } else { cx + gp / 2.0 };
@@ -844,16 +988,19 @@ impl Dock {
             }
         }
         self.start_r = sr;
-        pos += cell + 8.0;
-        g.line(
-            if vert { 14.0 } else { pos - 4.0 },
-            if vert { pos - 4.0 } else { 14.0 },
-            if vert { w - 14.0 } else { pos - 4.0 },
-            if vert { pos - 4.0 } else { h - 14.0 },
-            rgba(text, 0.1),
-            1.0,
-        );
+        if !self.items.is_empty() {
+            pos += cell + 8.0;
+            g.line(
+                if vert { 14.0 } else { pos - 4.0 },
+                if vert { pos - 4.0 } else { 14.0 },
+                if vert { w - 14.0 } else { pos - 4.0 },
+                if vert { pos - 4.0 } else { h - 14.0 },
+                rgba(text, 0.1),
+                1.0,
+            );
+        }
         let drag_to = self.dragging.and(self.mouse).map(|m| ((if vert { m.1 } else { m.0 }) - pos) / cell);
+        let icon_pad = (cell * 0.18).min(9.0);
         for (i, it) in self.items.iter().enumerate() {
             let r = slot(pos + i as f32 * cell);
             let hv = self.hv.get(&it.key).copied().unwrap_or(0.0);
@@ -870,7 +1017,7 @@ impl Dock {
                 3 => (-lift, 0.0),
                 _ => (0.0, -lift),
             };
-            let ir0 = inset(r, 9.0 - 2.5 * hv);
+            let ir0 = inset(r, icon_pad - 2.5 * hv);
             let ir = rect(ir0.left + lx, ir0.top + ly, ir0.right - ir0.left, ir0.bottom - ir0.top);
             match self.icons.get(&it.key).and_then(|b| b.clone()) {
                 Some(b) => g.image_rr(&b, ir, 6.0),
@@ -974,7 +1121,7 @@ impl Dock {
             };
             add(1, &it.name, false);
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-            if !it.path.starts_with("uwp:") {
+            if !it.path.starts_with("uwp:") && !it.path.starts_with("pwa:") && !it.path.starts_with("pid:") {
                 add(2, "Yeni pencere", true);
                 add(3, if it.pinned { "Dock'tan kaldır" } else { "Dock'a sabitle" }, true);
                 add(6, "Dosya konumunu aç", true);
@@ -1213,7 +1360,7 @@ impl Dock {
                 let down = self.down.take();
                 if let Some(di) = self.dragging.take() {
                     let first = self.hits.first().map(|h| if self.vertical() { h.0.top } else { h.0.left }).unwrap_or(0.0);
-                    let at = (((if self.vertical() { p.1 } else { p.0 }) - first) / Self::CELL).floor().max(0.0) as usize;
+                    let at = (((if self.vertical() { p.1 } else { p.0 }) - first) / self.cell).floor().max(0.0) as usize;
                     let pinned_n = self.items.iter().filter(|x| x.pinned).count();
                     let to = at.min(pinned_n.saturating_sub(1));
                     let it = self.items.remove(di);

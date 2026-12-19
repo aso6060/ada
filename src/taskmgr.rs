@@ -36,6 +36,7 @@ pub struct AppRow {
     pub cpu: f32,
     pub mem: u64,
     pub protected: bool,
+    pub icon: Option<Arc<Vec<u8>>>,
 }
 
 #[derive(Default, Clone)]
@@ -61,13 +62,16 @@ pub enum EndState {
 
 pub struct Tm {
     inner: Option<Arc<Mutex<Inner>>>,
-    pub sort_cpu: bool,
+    pub sort_mode: u8,
     pub end: EndState,
+    order: Vec<String>,
+    last_sort: Option<Instant>,
+    last_mode: u8,
 }
 
 impl Default for Tm {
     fn default() -> Self {
-        Self { inner: None, sort_cpu: true, end: EndState::Idle }
+        Self { inner: None, sort_mode: 1, end: EndState::Idle, order: Vec::new(), last_sort: None, last_mode: 1 }
     }
 }
 
@@ -75,6 +79,8 @@ impl Tm {
     pub fn poll(&mut self) -> Snap {
         let dead = self.inner.as_ref().map(|i| !i.lock().unwrap().alive).unwrap_or(true);
         if dead {
+            self.order.clear();
+            self.last_sort = None;
             let inner = Arc::new(Mutex::new(Inner { snap: Snap::default(), last_poll: Instant::now(), alive: true }));
             let th = inner.clone();
             let ok = std::thread::Builder::new().name("ada-taskmgr".into()).spawn(move || sampler(th)).is_ok();
@@ -127,11 +133,69 @@ impl Tm {
             EndState::Idle => None,
         }
     }
+
+    pub fn rows(&mut self, mut rows: Vec<AppRow>, query: &str, hold: bool, first_vis: usize) -> (Vec<AppRow>, usize) {
+        let mode = self.sort_mode;
+        let cmp = |a: &AppRow, b: &AppRow| match mode {
+            1 => (b.mem >> 24).cmp(&(a.mem >> 24)).then_with(|| a.key.cmp(&b.key)),
+            2 => a.display.to_lowercase().cmp(&b.display.to_lowercase()).then_with(|| a.key.cmp(&b.key)),
+            _ => ((b.cpu / 2.0).floor() as u32)
+                .cmp(&((a.cpu / 2.0).floor() as u32))
+                .then((b.mem >> 24).cmp(&(a.mem >> 24)))
+                .then_with(|| a.key.cmp(&b.key)),
+        };
+        let need_sort = self.order.is_empty()
+            || self.last_mode != mode
+            || (!hold && self.last_sort.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)));
+        let mut removed_above = 0usize;
+        let mut out = if need_sort {
+            rows.sort_by(cmp);
+            self.order = rows.iter().map(|r| r.key.clone()).collect();
+            self.last_sort = Some(Instant::now());
+            self.last_mode = mode;
+            rows
+        } else {
+            if hold {
+                self.last_sort = Some(Instant::now());
+            }
+            let mut map: HashMap<String, AppRow> = rows.into_iter().map(|r| (r.key.clone(), r)).collect();
+            let mut v = Vec::with_capacity(map.len());
+            let mut changed = false;
+            for (idx, k) in self.order.iter().enumerate() {
+                if let Some(r) = map.remove(k) {
+                    v.push(r);
+                } else {
+                    changed = true;
+                    if hold && idx < first_vis {
+                        removed_above += 1;
+                    }
+                }
+            }
+            if !map.is_empty() {
+                changed = true;
+                let mut extra: Vec<AppRow> = map.into_values().collect();
+                extra.sort_by(cmp);
+                v.extend(extra);
+            }
+            if changed {
+                self.order = v.iter().map(|r| r.key.clone()).collect();
+            }
+            v
+        };
+        let q = crate::search::fold(query.trim());
+        if !q.is_empty() {
+            out.retain(|r| crate::search::fold(&r.display).contains(&q) || r.key.contains(&q));
+            removed_above = 0;
+        }
+        (out, removed_above)
+    }
 }
 
 fn sampler(inner: Arc<Mutex<Inner>>) {
     let mut reader = ProcReader::default();
     let mut names: HashMap<String, Option<String>> = HashMap::new();
+    let mut icons: HashMap<String, Option<Arc<Vec<u8>>>> = HashMap::new();
+    let mut smooth: HashMap<String, f32> = HashMap::new();
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
     let mut prev: HashMap<ProcId, u64> = reader.read().into_iter().map(|p| (p.id, p.cpu_100ns)).collect();
     let mut prev_at = Instant::now();
@@ -150,13 +214,27 @@ fn sampler(inner: Arc<Mutex<Inner>>) {
         let mut rows = group(&prev, &raw, elapsed, cpus);
         prev = raw.iter().map(|p| (p.id, p.cpu_100ns)).collect();
         for r in &mut rows {
-            let desc = names.entry(r.key.clone()).or_insert_with(|| r.procs.iter().find_map(|p| exe_path(p.pid)).as_deref().and_then(file_description));
-            if let Some(d) = desc {
+            let p = smooth.get(&r.key).copied().unwrap_or(r.cpu);
+            let c = p * 0.65 + r.cpu * 0.35;
+            r.cpu = if c < 0.5 { 0.0 } else { c };
+            smooth.insert(r.key.clone(), r.cpu);
+            let need_meta = !names.contains_key(&r.key) || !icons.contains_key(&r.key);
+            if need_meta {
+                let path = r.procs.iter().find_map(|p| exe_path(p.pid));
+                names.entry(r.key.clone()).or_insert_with(|| path.as_deref().and_then(file_description));
+                icons.entry(r.key.clone()).or_insert_with(|| path.as_deref().and_then(|p| crate::dock::exe_icon_px(p, 32)).map(Arc::new));
+            }
+            if let Some(Some(d)) = names.get(&r.key) {
                 r.display = d.clone();
+            }
+            if let Some(ic) = icons.get(&r.key) {
+                r.icon = ic.clone();
             }
         }
         let alive_keys: HashSet<&str> = rows.iter().map(|r| r.key.as_str()).collect();
         names.retain(|k, _| alive_keys.contains(k.as_str()));
+        icons.retain(|k, _| alive_keys.contains(k.as_str()));
+        smooth.retain(|k, _| alive_keys.contains(k.as_str()));
         let count = raw.len();
         {
             let mut g = inner.lock().unwrap();
@@ -164,18 +242,6 @@ fn sampler(inner: Arc<Mutex<Inner>>) {
         }
         crate::notify();
     }
-}
-
-pub fn sorted(mut rows: Vec<AppRow>, by_cpu: bool, query: &str) -> Vec<AppRow> {
-    let q = crate::search::fold(query.trim());
-    if !q.is_empty() {
-        rows.retain(|r| crate::search::fold(&r.display).contains(&q) || r.key.contains(&q));
-    }
-    rows.sort_by(|a, b| {
-        let p = if by_cpu { b.cpu.total_cmp(&a.cpu) } else { std::cmp::Ordering::Equal };
-        p.then(b.mem.cmp(&a.mem)).then_with(|| a.key.cmp(&b.key))
-    });
-    rows
 }
 
 fn cpu_percent(prev: u64, cur: u64, elapsed_100ns: u64, cpus: u32) -> f32 {
@@ -198,6 +264,7 @@ fn group(prev: &HashMap<ProcId, u64>, cur: &[ProcRaw], elapsed: u64, cpus: u32) 
             cpu: 0.0,
             mem: 0,
             protected: false,
+            icon: None,
         });
         row.procs.push(p.id);
         row.cpu = (row.cpu + cpu).min(100.0);

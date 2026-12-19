@@ -101,6 +101,7 @@ impl App {
                 Tab::Media => self.page_media(c),
                 Tab::Agenda => self.page_agenda(c),
                 Tab::Timer => self.page_timer(c),
+                Tab::Water => self.page_water(c),
                 Tab::Notes => self.page_notes(c),
                 Tab::Assist => self.page_assist(c),
                 Tab::Clip => self.page_clip(c),
@@ -112,6 +113,7 @@ impl App {
                 Tab::Notices => self.page_notices(c),
                 Tab::Screen => self.page_screen(c),
                 Tab::Walls => self.page_walls(c),
+                Tab::Demo => self.page_demo(c),
                 Tab::Settings => self.page_settings(c),
             }
             self.draw_tooltip();
@@ -129,6 +131,12 @@ impl App {
         let (emo, _) = crate::weather::describe(w.code, w.day);
         let temp = self.cfg.fmt_temp(w.temp);
         let tw = self.gfx.measure(&temp, 13.0, 600);
+        let ps = self.cfg.pill_scale.clamp(70, 160) as f32 / 100.0;
+        let cx = (self.island.left + self.island.right) / 2.0;
+        let to_s = |x: f32, y: f32| (cx + (x - cx) * ps, self.island.top + (y - self.island.top) * ps);
+        let (x0, y0) = to_s(right - tw - 24.0, t);
+        let (x1, y1) = to_s(right + 4.0, t + h);
+        self.pill_weather_r = Rect { left: x0, top: y0, right: x1, bottom: y1 };
         self.gfx.text(&temp, rect(right - tw, t, tw + 2.0, h), 13.0, 600, self.th.text(0.95), Align::Left);
         self.gfx.emoji(emo, rect(right - tw - 22.0, t, 20.0, h), 13.0);
         tw + 24.0
@@ -141,6 +149,7 @@ impl App {
         let cy = t + h / 2.0;
         let accent = th.accent;
         let now = Local::now();
+        self.pill_weather_r = Rect::default();
         let clock = if self.cfg.show_seconds { now.format("%H:%M:%S").to_string() } else { now.format("%H:%M").to_string() };
         let (l, r) = if self.privacy_dots_on() {
             let (mic, cam) = {
@@ -160,7 +169,7 @@ impl App {
         };
         match self.pill_mode {
             PillMode::Tucked => {}
-            PillMode::Flash | PillMode::Charging | PillMode::Recording | PillMode::Job | PillMode::Meeting | PillMode::Fps => {
+            PillMode::Flash | PillMode::Water | PillMode::LowBat | PillMode::Charging | PillMode::Recording | PillMode::Job | PillMode::Meeting => {
                 self.draw_pill_extra(rect(l, t, r - l, h));
             }
             PillMode::Peek => {
@@ -189,10 +198,12 @@ impl App {
                 self.gfx.text(&format!("{}", (v * 100.0).round()), rect(r - 50.0, t, 38.0, h), 13.0, 600, th.text(1.0), Align::Right);
             }
             PillMode::Timer => {
-                let (label, frac, done) = if self.cd.running() || self.cd.done_at.is_some() {
-                    let rem = self.cd.remaining();
-                    let done = self.cd.done_at.is_some();
-                    (if done { "Süre doldu!".to_string() } else { crate::stores::fmt_clock(rem, false) }, if self.cd.total > 0.0 { (rem / self.cd.total) as f32 } else { 0.0 }, done)
+                let extra = self.running_timers_count().saturating_sub(1);
+                let (label, frac, done) = if let Some(cd) = self.active_timer() {
+                    let rem = cd.remaining();
+                    let done = cd.done_at.is_some();
+                    let txt = if done { "Süre doldu!".to_string() } else { crate::stores::fmt_clock(rem, false) };
+                    (txt, if cd.total > 0.0 { (rem / cd.total) as f32 } else { 0.0 }, done)
                 } else {
                     (crate::stores::fmt_clock(self.sw.elapsed(), false), 1.0, false)
                 };
@@ -206,21 +217,29 @@ impl App {
                 } else {
                     th.text(1.0)
                 };
-                self.gfx.text(&label, rect(l + 30.0, t, r - l - 40.0, h), 15.0, 650, col, Align::Center);
+                let right_pad = if extra > 0 { 40.0 } else { 10.0 };
+                self.gfx.text(&label, rect(l + 30.0, t, r - l - 30.0 - right_pad, h), 15.0, 650, col, Align::Center);
+                if extra > 0 {
+                    let br = rect(r - 38.0, t + 7.0, 28.0, h - 14.0);
+                    self.gfx.fill_rr(br, 7.0, th.acc(0.24));
+                    self.gfx.text(&format!("+{extra}"), br, 10.5, 750, th.acc(1.0), Align::Center);
+                }
             }
             PillMode::Match => {
                 if let Some(m) = self.live_mine() {
                     let pulse = 0.55 + 0.45 * (self.t * 3.0).sin().abs();
-                    self.gfx.circle(l + 16.0, cy, 4.0, rgba(RED, pulse));
+                    self.gfx.circle(l + 14.0, cy, 3.8, rgba(RED, pulse));
                     self.set_continuous();
-                    let mid = (l + r) / 2.0 - 4.0;
+                    let mid = (l + r) / 2.0 - 8.0;
                     let hs = if m.home_short.is_empty() { m.home.clone() } else { m.home_short.clone() };
                     let as_ = if m.away_short.is_empty() { m.away.clone() } else { m.away_short.clone() };
-                    self.gfx.text(&hs, rect(mid - 112.0, t, 76.0, h), 13.0, 650, th.text(1.0), Align::Right);
-                    self.gfx.text(&format!("{}  -  {}", m.hs, m.as_), rect(mid - 34.0, t, 68.0, h), 15.0, 750, th.text(1.0), Align::Center);
-                    self.gfx.text(&as_, rect(mid + 36.0, t, 76.0, h), 13.0, 650, th.text(1.0), Align::Left);
-                    let clk = if m.detail == "İY" { "İY".to_string() } else { m.clock.clone() };
-                    self.gfx.text(&clk, rect(r - 52.0, t, 40.0, h), 12.0, 650, rgba(GREEN, 1.0), Align::Right);
+                    self.team_logo(rect(mid - 108.0, cy - 9.0, 18.0, 18.0), &m.home_id, &m.home);
+                    self.gfx.text(&hs, rect(mid - 86.0, t, 54.0, h), 12.5, 650, th.text(1.0), Align::Right);
+                    self.gfx.text(&format!("{} - {}", m.hs, m.as_), rect(mid - 30.0, t, 60.0, h), 14.5, 750, th.text(1.0), Align::Center);
+                    self.gfx.text(&as_, rect(mid + 32.0, t, 54.0, h), 12.5, 650, th.text(1.0), Align::Left);
+                    self.team_logo(rect(mid + 90.0, cy - 9.0, 18.0, 18.0), &m.away_id, &m.away);
+                    let clk = if m.detail == "İY" { "İY".to_string() } else { m.clock };
+                    self.gfx.text(&clk, rect(r - 48.0, t, 38.0, h), 11.5, 650, rgba(GREEN, 1.0), Align::Right);
                 }
             }
             PillMode::Music => {
@@ -239,9 +258,11 @@ impl App {
                 let cw = self.gfx.measure(&clock, 13.0, 650);
                 let ax = l + 15.0 + cw + 10.0;
                 let ar = rect(ax, t + 7.0, h - 14.0, h - 14.0);
-                if let Some((_, bmp)) = &self.art {
-                    let bmp = bmp.clone();
-                    self.gfx.image_rr(&bmp, ar, 5.0);
+                if let Some((_, bmp, bw, bh)) = &self.art {
+                    let (bmp, bw, bh) = (bmp.clone(), *bw as f32, *bh as f32);
+                    let s = bw.min(bh);
+                    let src = rect((bw - s) / 2.0, (bh - s) / 2.0, s, s);
+                    self.gfx.image_rr_src(&bmp, ar, 5.0, Some(src));
                 } else {
                     self.gfx.fill_rr(ar, 5.0, th.ov(0.12));
                     self.gfx.icon(I_MUSIC, ar, 10.0, th.text(0.8));
@@ -316,12 +337,13 @@ impl App {
             return;
         }
         self.art_color = art.as_ref().and_then(|a| crate::extras::dominant(&a.2, a.0, a.1)).map(|c| (ver, c));
-        self.art = art.and_then(|a| self.gfx.make_bitmap(a.0, a.1, &a.2)).map(|b| (ver, b));
+        self.art = art.and_then(|a| self.gfx.make_bitmap(a.0, a.1, &a.2).map(|b| (ver, b, a.0, a.1)));
     }
 
     fn draw_header(&mut self, x0: f32, y0: f32) {
         let th = self.th;
         let now = Local::now();
+        self.pill_weather_r = Rect::default();
         self.gfx.text(&now.format("%H:%M").to_string(), rect(x0 + 22.0, y0 + 10.0, 80.0, 20.0), 16.0, 750, th.text(1.0), Align::Left);
         let date = format!("{} {}", now.day(), crate::i18n::tr(AYLAR[now.month0() as usize]));
         self.gfx.text(&date, rect(x0 + 22.0, y0 + 29.0, 84.0, 16.0), 11.0, 500, th.muted(1.0), Align::Left);

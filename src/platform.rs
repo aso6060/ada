@@ -188,8 +188,19 @@ pub fn fullscreen_app(own: HWND, mon: RECT) -> bool {
         if matches!(name.as_str(), "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
             return false;
         }
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        if IsZoomed(fg).as_bool() && ((style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_THICKFRAME.0) != 0) {
+            return false;
+        }
         let mut r = RECT::default();
-        if GetWindowRect(fg, &mut r).is_err() {
+        let got = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+            fg,
+            windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !got && GetWindowRect(fg, &mut r).is_err() {
             return false;
         }
         r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom
@@ -337,35 +348,49 @@ pub fn quick_worker(shared: std::sync::Arc<crate::Shared>, rx: std::sync::mpsc::
         *shared.quick.lock().unwrap() = st;
         crate::notify();
     };
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            QuickCmd::Refresh => {}
-            QuickCmd::ToggleRadio(wifi) => {
-                if let Ok(list) = Radio::GetRadiosAsync().and_then(|o| o.get()) {
-                    for r in list {
-                        let k = r.Kind().ok();
-                        if (wifi && k == Some(RadioKind::WiFi)) || (!wifi && k == Some(RadioKind::Bluetooth)) {
-                            let on = r.State().map(|s| s == RadioState::On).unwrap_or(false);
-                            let _ = r.SetStateAsync(if on { RadioState::Off } else { RadioState::On }).and_then(|o| o.get());
+    read(&shared);
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_secs(90)) {
+            Ok(cmd) => {
+                match cmd {
+                    QuickCmd::Refresh => {}
+                    QuickCmd::ToggleRadio(wifi) => {
+                        if let Ok(list) = Radio::GetRadiosAsync().and_then(|o| o.get()) {
+                            for r in list {
+                                let k = r.Kind().ok();
+                                if (wifi && k == Some(RadioKind::WiFi)) || (!wifi && k == Some(RadioKind::Bluetooth)) {
+                                    let on = r.State().map(|s| s == RadioState::On).unwrap_or(false);
+                                    let _ = r.SetStateAsync(if on { RadioState::Off } else { RadioState::On }).and_then(|o| o.get());
+                                }
+                            }
                         }
                     }
+                    QuickCmd::Brightness(v) => {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("powershell.exe")
+                            .args([
+                                "-NoProfile",
+                                "-NonInteractive",
+                                "-Command",
+                                &format!("(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods) | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={v}}}"),
+                            ])
+                            .creation_flags(0x0800_0000)
+                            .status();
+                    }
                 }
+                while rx.try_recv().is_ok() {}
+                read(&shared);
             }
-            QuickCmd::Brightness(v) => {
-                use std::os::windows::process::CommandExt;
-                let _ = std::process::Command::new("powershell.exe")
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        &format!("(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods) | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={v}}}"),
-                    ])
-                    .creation_flags(0x0800_0000)
-                    .status();
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let devs = bt_devices();
+                let mut q = shared.quick.lock().unwrap();
+                q.bt_devices = devs;
+                q.loaded = true;
+                drop(q);
+                crate::notify();
             }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        while rx.try_recv().is_ok() {}
-        read(&shared);
     }
 }
 
@@ -453,6 +478,53 @@ pub fn bt_devices() -> Vec<BtDevice> {
         }
     }
     let mut v: Vec<BtDevice> = out.into_iter().filter(|o| o.2 && !o.1.name.is_empty()).map(|o| o.1).collect();
+    let has_bt_pad = v.iter().any(|d| {
+        d.connected
+            && d.battery.is_some()
+            && {
+                let n = d.name.to_ascii_lowercase();
+                n.contains("controller") || n.contains("xbox") || n.contains("gamepad") || n.contains("dualsense") || n.contains("dualshock")
+            }
+    });
+    if !has_bt_pad {
+        v.extend(xinput_gamepads());
+    }
     v.sort_by_key(|d| (!d.connected, d.name.clone()));
     v
+}
+
+fn xinput_gamepads() -> Vec<BtDevice> {
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    #[repr(C)]
+    #[derive(Default)]
+    struct BatInfo {
+        ty: u8,
+        lvl: u8,
+    }
+    type FnGetBat = unsafe extern "system" fn(u32, u8, *mut BatInfo) -> u32;
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(lib) = LoadLibraryW(w!("xinput1_4.dll")).or_else(|_| LoadLibraryW(w!("xinput1_3.dll"))) else {
+            return out;
+        };
+        let Some(p) = GetProcAddress(lib, s!("XInputGetBatteryInformation")) else {
+            return out;
+        };
+        let f: FnGetBat = std::mem::transmute(p);
+        for idx in 0..4u32 {
+            let mut bi = BatInfo::default();
+            if f(idx, 0, &mut bi) == 0 && (bi.ty == 2 || bi.ty == 3) {
+                let pct = match bi.lvl {
+                    0 => 5,
+                    1 => 15,
+                    2 => 55,
+                    _ => 95,
+                };
+                let name = if idx == 0 { "Gamepad".to_string() } else { format!("Gamepad #{}", idx + 1) };
+                out.push(BtDevice { name, connected: true, battery: Some(pct) });
+            }
+        }
+    }
+    out
 }

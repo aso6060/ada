@@ -17,7 +17,7 @@ pub const SC_DEVSUB: u32 = 217;
 pub const S_DOCKALPHA: u32 = 120;
 pub const S_DOCKSIZE: u32 = 121;
 pub const S_FENCEALPHA: u32 = 122;
-pub const OSD_COLORS: [(&str, [f32; 3]); 8] = [
+pub const OSD_COLORS: [(&str, [f32; 3]); 24] = [
     ("Beyaz", [0.96, 0.96, 0.98]),
     ("Mavi", [0.30, 0.60, 1.0]),
     ("Turkuaz", [0.20, 0.82, 0.90]),
@@ -26,6 +26,22 @@ pub const OSD_COLORS: [(&str, [f32; 3]); 8] = [
     ("Turuncu", [1.0, 0.55, 0.25]),
     ("Pembe", [1.0, 0.42, 0.68]),
     ("Mor", [0.66, 0.50, 1.0]),
+    ("Kırmızı", [0.94, 0.27, 0.27]),
+    ("Bordo", [0.73, 0.11, 0.19]),
+    ("Mercan", [1.0, 0.44, 0.38]),
+    ("Altın Sarısı", [1.0, 0.84, 0.0]),
+    ("Fıstık Yeşili", [0.64, 0.90, 0.21]),
+    ("Koyu Yeşil", [0.09, 0.64, 0.29]),
+    ("Açık Mavi", [0.22, 0.74, 0.97]),
+    ("Lacivert", [0.15, 0.39, 0.92]),
+    ("İndigo", [0.39, 0.40, 0.95]),
+    ("Lila", [0.85, 0.27, 0.94]),
+    ("Fuşya", [0.93, 0.28, 0.60]),
+    ("Kahverengi", [0.63, 0.38, 0.14]),
+    ("Gümüş", [0.80, 0.84, 0.88]),
+    ("Gri", [0.42, 0.45, 0.50]),
+    ("Koyu Gri", [0.22, 0.25, 0.32]),
+    ("Siyah", [0.08, 0.08, 0.09]),
 ];
 pub const ID_REPO: u32 = 43;
 
@@ -90,6 +106,7 @@ impl App {
         let th = self.th;
         let pick = self.cfg.fences_color.map(|i| SWATCHES[i as usize % SWATCHES.len()]);
         let glass = match pick {
+            Some(c) if c[0].max(c[1]).max(c[2]) < 0.15 => [0.04, 0.04, 0.05],
             Some(c) if th.t.dark => tone(c, 0.17),
             Some(c) => mix([0.97; 3], tone(c, 1.0), 0.16),
             None => th.glass,
@@ -319,7 +336,7 @@ impl App {
                 1 => {
                     self.user_hidden = false;
                     self.apply_visibility();
-                    self.cfg.settings_sub = 10;
+                    self.cfg.settings_sub = 2;
                     self.set_tab(Tab::Settings);
                     self.set_expanded(true);
                     self.pinned = true;
@@ -703,7 +720,7 @@ impl App {
         self.tip(rect(c.right - 30.0, c.top, 30.0, 30.0), "Başka resimler");
         let dr = rect(c.left, c.top + 38.0, c.right - c.left, 36.0);
         let lab = format!("Her gün yeni duvar kağıdı ({})", crate::wallpaper::CATS[(self.cfg.wall_cat as usize) % 8].0);
-        if self.toggle_row(dr, &lab, self.cfg.wall_daily) {
+        if self.toggle_row(dr, &lab, "", self.cfg.wall_daily) {
             self.cfg.wall_daily = !self.cfg.wall_daily;
             if self.cfg.wall_daily {
                 self.cfg.wall_day.clear();
@@ -792,7 +809,7 @@ impl App {
         let q = self.shared.quick.lock().unwrap().clone();
         let tr = rect(c.right - 150.0, c.top, 150.0, 30.0);
         let on = q.wifi.unwrap_or(false);
-        if self.toggle_row(tr, "Wi-Fi", on) {
+        if self.toggle_row(tr, "Wi-Fi", "", on) {
             let _ = self.quick_tx.send(crate::platform::QuickCmd::ToggleRadio(true));
         }
         if q.wifi.is_none() {
@@ -864,7 +881,7 @@ impl App {
         let th = self.th;
         let q = self.shared.quick.lock().unwrap().clone();
         let tr = rect(c.right - 170.0, c.top, 170.0, 30.0);
-        if self.toggle_row(tr, "Bluetooth", q.bt.unwrap_or(false)) {
+        if self.toggle_row(tr, "Bluetooth", "", q.bt.unwrap_or(false)) {
             let _ = self.quick_tx.send(crate::platform::QuickCmd::ToggleRadio(false));
         }
         let lr = rect(body.left, body.top, body.right - body.left, body.bottom - body.top - 40.0);
@@ -873,8 +890,8 @@ impl App {
         } else if q.bt_devices.is_empty() {
             self.empty_state(lr, '\u{E702}', (0x4CC9FF, 0x0A86CC), "Eşlenmiş cihaz yok", "Aşağıdan cihaz ekleyebilirsin.");
         } else {
-            let mut devs = q.bt_devices.clone();
-            devs.sort_by(|a, b| b.connected.cmp(&a.connected));
+            let mut devs = q.bt_devices;
+            devs.sort_by_key(|a| std::cmp::Reverse(a.connected));
             const RH: f32 = 46.0;
             let off = self.begin_scroll(SC_DEVSUB, lr);
             let mut y = lr.top - off;
@@ -1014,7 +1031,7 @@ impl App {
             Align::Left,
         );
         y += 48.0;
-        y += self.toggles(r, y, &[("Dock'u aç", |c| &mut c.dock_on)]);
+        y += self.toggles(r, y, &[("Dock'u aç", "Ekran kenarında sabitlenmiş ve açık uygulamaları gösteren çubuk açar.", |c| &mut c.dock_on)]);
         if self.cfg.dock_on {
             y += 6.0;
             self.section(r.left, y, w, "KONUM");
@@ -1053,7 +1070,14 @@ impl App {
                 self.cfg.dock_size = ((55.0 + nv * 75.0) / 5.0).round() as u8 * 5;
             }
             y += 50.0;
-            y += self.toggles(r, y, &[("Windows görev çubuğunu gizle", |c| &mut c.dock_hide_taskbar), ("Saat ve durum", |c| &mut c.dock_clock)]);
+            y += self.toggles(
+                r,
+                y,
+                &[
+                    ("Windows görev çubuğunu gizle", "Dock açıkken Windows görev çubuğunu gizler; Ada kapanınca geri gelir.", |c| &mut c.dock_hide_taskbar),
+                    ("Saat ve durum", "Sağ altta saat, ağ, ses, pil ve bildirim simgelerini gösterir.", |c| &mut c.dock_clock),
+                ],
+            );
             y += 6.0;
             self.gfx.text_wrap(
                 "İpucu: uygulamayı sabitlemek için dock'ta sağ tıkla. Bir dosyayı uygulamanın üstüne bırakırsan onunla açılır; .exe ya da kısayolu boşluğa bırakırsan sabitlenir.",
@@ -1090,9 +1114,9 @@ impl App {
             Align::Left,
         );
         y += 60.0;
-        y += self.toggles(r, y, &[("Masaüstü kutularını aç", |c| &mut c.fences_on)]);
+        y += self.toggles(r, y, &[("Masaüstü kutularını aç", "Masaüstü dosyalarını taşınabilir ve katlanabilir kutularda toplar.", |c| &mut c.fences_on)]);
         if self.cfg.fences_on {
-            y += self.toggles(r, y, &[("Windows masaüstü simgelerini gizle", |c| &mut c.fences_hide_icons)]);
+            y += self.toggles(r, y, &[("Windows masaüstü simgelerini gizle", "Asıl masaüstü simgelerini gizleyip yalnızca kutuları gösterir.", |c| &mut c.fences_hide_icons)]);
             y += 4.0;
             let rr = rect(r.left, y, w, 40.0);
             self.gfx.fill_rr(rr, 12.0, th.ov(0.05));
@@ -1104,29 +1128,38 @@ impl App {
             }
             y += 48.0;
             {
-                use crate::theme::SWATCHES;
+                use crate::theme::{SWATCHES, SWATCH_NAMES};
                 let before_c = self.cfg.fences_color;
-                self.gfx.text("Renk", rect(r.left + 2.0, y, 60.0, 30.0), 12.0, 550, th.text(0.92), Align::Left);
-                let auto = rect(r.left + 60.0, y, 30.0, 30.0);
-                self.gfx.fill_rr_grad(auto, 15.0, rgba(th.accent, 1.0), rgba(th.glass, 1.0));
-                self.gfx.icon('\u{E790}', auto, 12.0, th.text(0.9));
+                self.gfx.text("Renk", rect(r.left + 2.0, y, 120.0, 20.0), 12.0, 550, th.text(0.92), Align::Left);
+                y += 24.0;
+                let cols_sw = 13usize;
+                let step = ((w - 2.0) / cols_sw as f32).min(33.5);
+                let row_h = 34.0;
+                let auto = rect(r.left, y, 28.0, 28.0);
+                self.gfx.fill_rr_grad(auto, 14.0, rgba(th.accent, 1.0), rgba(th.glass, 1.0));
+                self.gfx.icon('\u{E790}', auto, 11.5, th.text(0.9));
                 if self.cfg.fences_color.is_none() {
-                    self.gfx.ring(auto.left + 15.0, auto.top + 15.0, 17.0, th.text(1.0), 2.0);
+                    self.gfx.ring(auto.left + 14.0, auto.top + 14.0, 15.5, th.text(1.0), 2.0);
                 }
                 self.tip(auto, "Otomatik: ada ve dock ile aynı renk");
                 self.hot(auto, 0, crate::widgets::HotKind::Button);
                 if self.take_click(auto) {
                     self.cfg.fences_color = None;
                 }
-                let step = ((w - 100.0) / SWATCHES.len() as f32).min(34.0);
                 for (i, sw) in SWATCHES.iter().enumerate() {
-                    let cx = r.left + 100.0 + i as f32 * step;
-                    let rr = rect(cx, y, 30.0, 30.0);
+                    let slot = i + 1;
+                    let cx = r.left + (slot % cols_sw) as f32 * step;
+                    let cy = y + (slot / cols_sw) as f32 * row_h;
+                    let rr = rect(cx, cy, 28.0, 28.0);
                     let sel = self.cfg.fences_color == Some(i as u8);
+                    let big = self.mouse_in(rr) || sel;
+                    let rad = if big { 12.0 } else { 10.5 };
+                    self.gfx.circle(cx + 14.0, cy + 14.0, rad, rgba(*sw, 1.0));
+                    self.gfx.ring(cx + 14.0, cy + 14.0, rad, th.ov(0.26), 1.0);
                     if sel {
-                        self.gfx.ring(cx + 15.0, y + 15.0, 16.0, th.text(1.0), 2.0);
+                        self.gfx.ring(cx + 14.0, cy + 14.0, 15.0, th.text(1.0), 2.0);
                     }
-                    self.gfx.circle(cx + 15.0, y + 15.0, if self.mouse_in(rr) || sel { 12.5 } else { 11.0 }, rgba(*sw, 1.0));
+                    self.tip(rr, SWATCH_NAMES[i]);
                     self.hot(rr, 0, crate::widgets::HotKind::Button);
                     if self.take_click(rr) {
                         self.cfg.fences_color = Some(i as u8);
@@ -1136,7 +1169,8 @@ impl App {
                     self.save_cfg();
                     self.sync_fences();
                 }
-                y += 42.0;
+                let rows_sw = (SWATCHES.len() + 1).div_ceil(cols_sw);
+                y += rows_sw as f32 * row_h + 10.0;
             }
             if self.button_icon(rect(r.left, y, 170.0, 34.0), Some('\u{E710}'), "Yeni kutu oluştur", Btn::Accent) {
                 crate::fences::new_fence();
@@ -1167,27 +1201,32 @@ impl App {
         }
     }
 
-    pub fn set_idle(&mut self, r: Rect, mut y: f32) -> f32 {
+    pub fn set_osd_colors(&mut self, r: Rect, mut y: f32) -> f32 {
         let w = r.right - r.left;
         let y0 = y;
         let th = self.th;
         self.section(r.left, y, w, "SES VE PARLAKLIK ÇUBUĞU RENGİ");
         y += 24.0;
         let before = self.cfg.osd_color;
-        let step = ((w - 4.0) / (OSD_COLORS.len() + 1) as f32).min(40.0);
+        let cols_sw = 13usize;
+        let step = ((w - 2.0) / cols_sw as f32).min(33.5);
+        let row_h = 34.0;
         for i in 0..=OSD_COLORS.len() {
-            let cx = r.left + i as f32 * step;
-            let rr = rect(cx, y, 30.0, 30.0);
+            let cx = r.left + (i % cols_sw) as f32 * step;
+            let cy = y + (i / cols_sw) as f32 * row_h;
+            let rr = rect(cx, cy, 28.0, 28.0);
             let sel = self.cfg.osd_color as usize == i;
-            if sel {
-                self.gfx.ring(cx + 15.0, y + 15.0, 16.0, th.text(1.0), 2.0);
-            }
             let big = self.mouse_in(rr) || sel;
             let (name, col) = if i == 0 { ("Temanın rengi", th.accent) } else { OSD_COLORS[i - 1] };
             if i == 0 {
-                self.gfx.fill_rr_grad(inset(rr, if big { 2.5 } else { 4.0 }), 13.0, rgba(th.accent, 1.0), rgba(th.t.accent2, 1.0));
+                self.gfx.fill_rr_grad(inset(rr, if big { 2.0 } else { 3.5 }), 12.5, rgba(th.accent, 1.0), rgba(th.t.accent2, 1.0));
             } else {
-                self.gfx.circle(cx + 15.0, y + 15.0, if big { 12.5 } else { 11.0 }, rgba(col, 1.0));
+                let rad = if big { 12.0 } else { 10.5 };
+                self.gfx.circle(cx + 14.0, cy + 14.0, rad, rgba(col, 1.0));
+                self.gfx.ring(cx + 14.0, cy + 14.0, rad, th.ov(0.26), 1.0);
+            }
+            if sel {
+                self.gfx.ring(cx + 14.0, cy + 14.0, 15.0, th.text(1.0), 2.0);
             }
             self.tip(rr, name);
             self.hot(rr, 0, HotKind::Button);
@@ -1199,26 +1238,8 @@ impl App {
             self.save_cfg();
             self.sync_dock();
         }
-        y += 44.0;
-        self.section(r.left, y, w, "BOŞTAYKEN (ÇALAN BİR ŞEY YOKKEN)");
-        y += 24.0;
-        if let Some(i) = self.segmented(rect(r.left, y, w, 32.0), &["Saat", "İnce çizgi", "Boş hap", "Gizli"], self.cfg.idle_mode as usize) {
-            self.cfg.idle_mode = i as u8;
-            self.save_cfg();
-        }
-        y += 40.0;
-        let prev = self.cfg.space_preview;
-        y += self.toggles(
-            r,
-            y,
-            &[("Büyütülmüş pencerede ince çizgiye küçül", |c| &mut c.shrink_maximized), ("Explorer'da Space ile hızlı önizleme", |c| &mut c.space_preview)],
-        );
-        if prev != self.cfg.space_preview {
-            crate::preview::ENABLED.store(self.cfg.space_preview, Ordering::Relaxed);
-            if self.cfg.space_preview {
-                crate::hooks::start(self.hwnd);
-            }
-        }
+        let rows_sw = (OSD_COLORS.len() + 1).div_ceil(cols_sw);
+        y += rows_sw as f32 * row_h + 10.0;
         y - y0
     }
 
@@ -1234,19 +1255,6 @@ impl App {
             self.save_cfg();
         }
         y += 42.0;
-        self.section(r.left, y, w, "GİZLİLİK VE BİLDİRİMLER");
-        y += 24.0;
-        let wn = self.cfg.win_notifs;
-        y += self.toggles(
-            r,
-            y,
-            &[("Parola yöneticisi kopyalarını şifreli sakla (kapalıysa hiç kaydetme)", |c| &mut c.clip_secret_keep), ("Windows bildirimlerini yansıt", |c| &mut c.win_notifs)],
-        );
-        if !wn && self.cfg.win_notifs {
-            let s = self.shared.clone();
-            std::thread::spawn(move || crate::winnotif::run(s));
-        }
-        y += 8.0;
         self.section(r.left, y, w, &format!("GÜNCELLEME · SÜRÜM {}", crate::updater::VERSION));
         y += 24.0;
         let f = rect(r.left, y, w - 130.0, 34.0);
@@ -1263,7 +1271,7 @@ impl App {
             self.set_focus(None);
         }
         y += 42.0;
-        y += self.toggles(r, y, &[("Otomatik denetle (10 dakikada bir)", |c| &mut c.auto_update)]);
+        y += self.toggles(r, y, &[("Otomatik denetle (10 dk)", "GitHub deposunda yeni sürüm olup olmadığını düzenli kontrol eder.", |c| &mut c.auto_update)]);
         let u = self.shared.update.lock().unwrap().clone();
         let status = if u.installing {
             "Kuruluyor…".to_string()

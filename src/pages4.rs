@@ -53,10 +53,11 @@ impl App {
             crate::platform::task_manager();
         }
         self.tip(xr, "Windows Görev Yöneticisi");
-        let sel = if self.tm.sort_cpu { 0 } else { 1 };
-        let segr = rect(xr.left - 156.0, hy, 150.0, 28.0);
-        if let Some(i) = self.segmented(segr, &["CPU", "Bellek"], sel) {
-            self.tm.sort_cpu = i == 0;
+        let sel = (self.tm.sort_mode as usize).min(2);
+        let segr = rect(xr.left - 198.0, hy, 192.0, 28.0);
+        if let Some(i) = self.segmented(segr, &["CPU", "Bellek", "Ad"], sel) {
+            self.tm.sort_mode = i as u8;
+            self.reset_scroll(SC_TM);
         }
         let sf = rect(c.left + 116.0, hy, segr.left - c.left - 124.0, 28.0);
         self.text_field(ID_TM_SEARCH, sf, "Uygulama ara", false, false);
@@ -66,15 +67,25 @@ impl App {
             self.gfx.text("Okunuyor…", lr, 12.0, 500, th.muted(1.0), Align::Center);
             return;
         }
+        const RH: f32 = 32.0;
+        let step = RH + 2.0;
         let q = self.edit_text(ID_TM_SEARCH);
-        let rows = crate::taskmgr::sorted(snap.rows, self.tm.sort_cpu, &q);
+        let cur_off = self.scrolls.get(&SC_TM).map(|s| s.0).unwrap_or(0.0);
+        let first_vis = (cur_off / step).floor().max(0.0) as usize;
+        let hold = self.mouse_in(c) || self.tm.target().is_some();
+        let (rows, removed_above) = self.tm.rows(snap.rows, &q, hold, first_vis);
+        if removed_above > 0 {
+            let delta = removed_above as f32 * step;
+            if let Some(e) = self.scrolls.get_mut(&SC_TM) {
+                e.0 = (e.0 - delta).max(0.0);
+                e.1 = (e.1 - delta).max(0.0);
+            }
+        }
         if rows.is_empty() {
             self.empty_state(lr, '\u{E721}', Tab::Tasks.colors(), "Eşleşen uygulama yok", "Başka bir ad dene.");
             return;
         }
-        let mut new_icons = 0;
 
-        const RH: f32 = 32.0;
         let off = self.begin_scroll(SC_TM, lr);
         let mut y = lr.top - off;
         let target = self.tm.target().map(str::to_string);
@@ -86,8 +97,8 @@ impl App {
         }
         let mut act: Option<Act> = None;
         for (i, r) in rows.iter().enumerate() {
-            let rr = rect(lr.left, y, lr.right - lr.left - 8.0, RH);
-            y += RH + 2.0;
+            let rr = rect(lr.left, y, lr.right - lr.left - 14.0, RH);
+            y += step;
             if rr.bottom < lr.top || rr.top > lr.bottom {
                 continue;
             }
@@ -98,15 +109,11 @@ impl App {
             }
             let ir = rect(rr.left + 6.0, rr.top + 5.0, 22.0, 22.0);
             let ck = format!("exeicon:{}", r.key);
-            if !self.img_cache.contains_key(&ck) && new_icons < 4 {
-                new_icons += 1;
-                let bmp = r
-                    .procs
-                    .first()
-                    .and_then(|p| crate::taskmgr::exe_path(p.pid))
-                    .and_then(|path| crate::dock::exe_icon_px(&path, 32))
-                    .and_then(|px| self.gfx.make_bitmap(32, 32, &px))
-                    .map(|b| (b, 32, 32));
+            if !self.img_cache.contains_key(&ck) {
+                if self.img_cache.len() > 160 {
+                    self.img_cache.clear();
+                }
+                let bmp = r.icon.as_deref().and_then(|px| self.gfx.make_bitmap(32, 32, px)).map(|b| (b, 32, 32));
                 self.img_cache.insert(ck.clone(), bmp);
             }
             match self.img_cache.get(&ck).cloned().flatten() {

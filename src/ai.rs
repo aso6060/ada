@@ -175,12 +175,13 @@ pub fn translate(shared: Arc<Shared>, text: String, to: String) {
         let lang = LANGS.iter().find(|l| l.0 == to).map(|l| l.1).unwrap_or("İngilizce");
         let (out, note) = if !key.is_empty() {
             let c = json!([{"role": "user", "parts": [{"text": text}]}]);
-            match gemini(&key, c, &format!("Verilen metni {lang} diline çevir. Sadece çeviriyi yaz, açıklama ekleme.")) {
+            let sys = format!("Verilen metnin kaynak dilini otomatik algıla ve anlamını, tonunu ve satır yapısını koruyarak doğal ve doğru bir şekilde {lang} diline çevir. Yalnızca çeviriyi yaz, başka hiçbir açıklama ekleme.");
+            match gemini(&key, c, &sys) {
                 Ok(t) => (t.trim().to_string(), "Çeviri: Gemini".to_string()),
-                Err(e) => (crate::i18n::trs(&format!("Hata: {e}")), String::new()),
+                Err(_) => free_translate(&text, &to, lang),
             }
         } else {
-            (mymemory(&text, &to).unwrap_or_else(|| crate::i18n::trs("Çevrilemedi (internet?)")), "Çeviri: MyMemory (ücretsiz, günlük sınırlı). Gemini anahtarı girersen daha iyi çevirir.".to_string())
+            free_translate(&text, &to, lang)
         };
         let mut a = shared.ai.lock().unwrap();
         a.tr_busy = false;
@@ -191,26 +192,147 @@ pub fn translate(shared: Arc<Shared>, text: String, to: String) {
     });
 }
 
-fn mymemory(text: &str, to: &str) -> Option<String> {
-    let tr_chars = text.chars().any(|c| "çğıöşüÇĞİÖŞÜ".contains(c));
-    let src = if to == "tr" { "en" } else if tr_chars || to != "tr" { "tr" } else { "en" };
+fn lang_name(code: &str) -> String {
+    let c = code.split(['-', '_']).next().unwrap_or(code).to_ascii_lowercase();
+    if let Some((_, n)) = LANGS.iter().find(|l| l.0 == c) {
+        return (*n).to_string();
+    }
+    match c.as_str() {
+        "ja" => "Japonca".into(),
+        "ko" => "Korece".into(),
+        "zh" => "Çince".into(),
+        "pt" => "Portekizce".into(),
+        "nl" => "Felemenkçe".into(),
+        "pl" => "Lehçe".into(),
+        "uk" => "Ukraynaca".into(),
+        "el" => "Yunanca".into(),
+        "az" => "Azerbaycanca".into(),
+        _ => c.to_uppercase(),
+    }
+}
+
+fn free_translate(text: &str, to: &str, to_name: &str) -> (String, String) {
+    if let Some((res, src)) = google_translate(text, to) {
+        let note = match src {
+            Some(s) => format!("{} → {to_name}", lang_name(&s)),
+            None => format!("Google Çeviri → {to_name}"),
+        };
+        return (res, note);
+    }
+    if let Some((res, src)) = mymemory(text, to) {
+        let note = match src {
+            Some(s) => format!("{} → {to_name}", lang_name(&s)),
+            None => format!("MyMemory → {to_name}"),
+        };
+        return (res, note);
+    }
+    (crate::i18n::trs("Çevrilemedi (internet?)"), String::new())
+}
+
+fn split_chunks(text: &str, limit: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for line in text.split('\n') {
+        let add = if cur.is_empty() { line.len() } else { line.len() + 1 };
+        if !cur.is_empty() && cur.len() + add > limit {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        if line.len() > limit {
+            let mut sub = String::new();
+            for word in line.split_inclusive(' ') {
+                if !sub.is_empty() && sub.len() + word.len() > limit {
+                    chunks.push(std::mem::take(&mut sub));
+                }
+                sub.push_str(word);
+            }
+            if !sub.is_empty() {
+                cur = sub;
+            }
+        } else {
+            if !cur.is_empty() {
+                cur.push('\n');
+            }
+            cur.push_str(line);
+        }
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+fn google_translate(text: &str, to: &str) -> Option<(String, Option<String>)> {
     let mut out = Vec::new();
-    for chunk in text.split("\n\n") {
-        let chunk: String = chunk.chars().take(480).collect();
+    let mut detected: Option<String> = None;
+    for chunk in split_chunks(text, 1400) {
         if chunk.trim().is_empty() {
+            out.push(chunk);
             continue;
         }
-        let v: Value = ureq::get("https://api.mymemory.translated.net/get")
+        let v: Value = ureq::get("https://clients5.google.com/translate_a/t")
+            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .query("client", "dict-chrome-ex")
+            .query("sl", "auto")
+            .query("tl", to)
             .query("q", &chunk)
-            .query("langpair", &format!("{src}|{to}"))
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(15))
             .call()
             .ok()?
             .into_json()
             .ok()?;
-        out.push(v["responseData"]["translatedText"].as_str()?.to_string());
+        let arr = v.as_array()?;
+        let mut piece = String::new();
+        for item in arr {
+            if let Some(pair) = item.as_array() {
+                if let Some(s) = pair.first().and_then(|x| x.as_str()) {
+                    piece.push_str(s);
+                }
+                if detected.is_none() {
+                    detected = pair.get(1).and_then(|x| x.as_str()).map(|s| s.to_string());
+                }
+            } else if let Some(s) = item.as_str() {
+                piece.push_str(s);
+            }
+        }
+        if piece.is_empty() {
+            return None;
+        }
+        out.push(piece);
     }
-    Some(out.join("\n\n"))
+    if out.is_empty() { None } else { Some((out.join("\n"), detected)) }
+}
+
+fn mymemory(text: &str, to: &str) -> Option<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut detected: Option<String> = None;
+    for chunk in split_chunks(text, 450) {
+        if chunk.trim().is_empty() {
+            out.push(chunk);
+            continue;
+        }
+        let v: Value = ureq::get("https://api.mymemory.translated.net/get")
+            .query("q", &chunk)
+            .query("langpair", &format!("Autodetect|{to}"))
+            .query("mt", "1")
+            .timeout(Duration::from_secs(15))
+            .call()
+            .ok()?
+            .into_json()
+            .ok()?;
+        let neural = v["matches"]
+            .as_array()
+            .and_then(|m| m.iter().find(|x| x["model"].as_str() == Some("neural")))
+            .and_then(|x| x["translation"].as_str());
+        let t = neural.or_else(|| v["responseData"]["translatedText"].as_str())?;
+        if t.contains("MYMEMORY WARNING") {
+            return None;
+        }
+        if detected.is_none() {
+            detected = v["responseData"]["detectedLanguage"].as_str().map(|s| s.to_string());
+        }
+        out.push(t.to_string());
+    }
+    if out.is_empty() { None } else { Some((out.join("\n"), detected)) }
 }
 
 pub fn test_key(shared: Arc<Shared>) {

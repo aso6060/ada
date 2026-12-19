@@ -150,6 +150,14 @@ impl App {
         if self.flash.as_ref().map(|f| f.2.elapsed().as_millis() > 1700).unwrap_or(false) {
             self.flash = None;
         }
+        if self.water_alert.map(|t| t.elapsed().as_millis() > crate::water::WATER_ALERT_MS + 100).unwrap_or(false) {
+            self.water_alert = None;
+            self.apply_visibility();
+        }
+        if self.lowbat.as_ref().map(|b| b.3.elapsed().as_millis() > crate::water::LOWBAT_MS + 100).unwrap_or(false) {
+            self.lowbat = None;
+            self.apply_visibility();
+        }
     }
 
     pub fn apply_web(&mut self) {
@@ -426,6 +434,8 @@ impl App {
         let h = r.bottom - r.top;
         let cy = t + h / 2.0;
         match self.pill_mode {
+            PillMode::Water => self.draw_water_pill(r),
+            PillMode::LowBat => self.draw_lowbat_pill(r),
             PillMode::Flash => {
                 let (text, icon) = self.flash.as_ref().map(|f| (f.0.clone(), f.1)).unwrap_or_default();
                 let caps_on = text.starts_with("Caps Lock açık");
@@ -506,28 +516,6 @@ impl App {
                     let jr = rect(rt - 66.0, t + 6.0, 56.0, h - 12.0);
                     self.gfx.fill_rr(jr, (h - 12.0) / 2.0, th.acc(1.0));
                     self.gfx.text("Katıl", jr, 11.0, 700, th.on_acc(), Align::Center);
-                }
-            }
-            PillMode::Fps => {
-                let s = self.shared.sys.lock().unwrap().clone();
-                let fps = match (self.fps_val, crate::fps::STATE.load(std::sync::atomic::Ordering::Relaxed)) {
-                    (Some(f), _) => format!("{:.0}", f),
-                    (None, 2) => "izin?".into(),
-                    _ => "—".into(),
-                };
-                self.gfx.text(&fps, rect(l + 12.0, t, 52.0, h), 14.0, 800, rgba(GREEN, 1.0), Align::Left);
-                let fw = self.gfx.measure(&fps, 14.0, 800);
-                self.gfx.text("FPS", rect(l + 12.0 + fw + 4.0, t + 1.0, 30.0, h), 9.5, 700, th.muted(1.0), Align::Left);
-                let mut x = l + 100.0;
-                let parts = [("CPU", Some(s.cpu), s.cpu_temp), ("GPU", s.gpu, s.gpu_temp)];
-                for (name, load, temp) in parts {
-                    let Some(ld) = load else { continue };
-                    let txt = match temp {
-                        Some(tc) => format!("{name} {:.0}% {:.0}°", ld, tc),
-                        None => format!("{name} {:.0}%", ld),
-                    };
-                    self.gfx.text(&txt, rect(x, t, 80.0, h), 11.0, 600, th.text(0.9), Align::Left);
-                    x += 76.0;
                 }
             }
             _ => {}

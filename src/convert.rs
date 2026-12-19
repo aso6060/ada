@@ -203,7 +203,7 @@ pub fn decode(src: &str, max: u32) -> Option<(u32, u32, Vec<u8>)> {
 
 fn image(src: &str, out: &Path, fmt: &str) -> std::result::Result<PathBuf, String> {
     let (w, h, px) = decode(src, 0).ok_or("Resim okunamadı")?;
-    encode(out, w, h, &px, fmt).map_err(|e| e.message().to_string())?;
+    encode(out, w, h, &px, fmt).map_err(|e| e.message())?;
     Ok(out.to_path_buf())
 }
 
@@ -296,7 +296,7 @@ fn media(src: &str, dir: &Path, stem: &str, target: &str) -> std::result::Result
         Ok(path)
     };
     run().map_err(|e| {
-        let m = e.message().to_string();
+        let m = e.message();
         if m.is_empty() {
             "Dosya dönüştürülemedi".to_string()
         } else {
@@ -326,7 +326,7 @@ fn pdf_pages(src: &str, dir: &Path, stem: &str) -> std::result::Result<PathBuf, 
         }
         Ok(sub)
     };
-    run().map_err(|e| if e.message().is_empty() { "PDF okunamadı (parolalı olabilir)".to_string() } else { e.message().to_string() })
+    run().map_err(|e| if e.message().is_empty() { "PDF okunamadı (parolalı olabilir)".to_string() } else { e.message() })
 }
 
 fn ps_quote(s: &str) -> String {

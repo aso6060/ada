@@ -8,9 +8,13 @@ use std::time::{Duration, Instant};
 pub struct Hour {
     pub label: String,
     pub temp: f32,
+    pub feels: f32,
+    pub humidity: f32,
+    pub wind: f32,
     pub code: i32,
     pub day: bool,
     pub pop: f32,
+    pub day_idx: u8,
 }
 
 #[derive(Clone, Default)]
@@ -20,6 +24,11 @@ pub struct Day {
     pub max: f32,
     pub min: f32,
     pub pop: f32,
+    pub wind: f32,
+    pub uv: f32,
+    pub rain: f32,
+    pub sunrise: String,
+    pub sunset: String,
 }
 
 #[derive(Clone, Default)]
@@ -31,9 +40,11 @@ pub struct Weather {
     pub feels: f32,
     pub humidity: f32,
     pub wind: f32,
+    pub pressure: f32,
     pub code: i32,
     pub day: bool,
     pub hours: Vec<Hour>,
+    pub all_hours: Vec<Hour>,
     pub days: Vec<Day>,
     pub alerts: Vec<(String, String)>,
     pub stamp: Option<Instant>,
@@ -101,9 +112,9 @@ fn forecast(lat: f64, lon: f64) -> Option<Value> {
         .query("longitude", &lon.to_string())
         .query("timezone", "auto")
         .query("forecast_days", "7")
-        .query("current", "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day")
-        .query("hourly", "temperature_2m,weather_code,is_day,precipitation_probability,wind_gusts_10m")
-        .query("daily", "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max")
+        .query("current", "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day,surface_pressure")
+        .query("hourly", "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day,precipitation_probability,wind_gusts_10m")
+        .query("daily", "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max,uv_index_max,precipitation_sum,sunrise,sunset")
         .timeout(Duration::from_secs(12))
         .call()
         .ok()?
@@ -122,6 +133,7 @@ fn parse(place: &str, d: &Value) -> Option<Weather> {
         feels: f(&c["apparent_temperature"]),
         humidity: f(&c["relative_humidity_2m"]),
         wind: f(&c["wind_speed_10m"]),
+        pressure: f(&c["surface_pressure"]),
         code: c["weather_code"].as_i64().unwrap_or(3) as i32,
         day: c["is_day"].as_i64().unwrap_or(1) == 1,
         stamp: Some(Instant::now()),
@@ -131,15 +143,25 @@ fn parse(place: &str, d: &Value) -> Option<Weather> {
     let h = &d["hourly"];
     let times = h["time"].as_array()?;
     let start = times.iter().position(|t| t.as_str().unwrap_or("") >= &cur_time[..cur_time.len().min(13)]).unwrap_or(0);
-    for i in start..(start + 24).min(times.len()) {
+    let mk_hour = |i: usize, is_now: bool| -> Hour {
         let t = times[i].as_str().unwrap_or("");
-        w.hours.push(Hour {
-            label: if i == start { "Şimdi".into() } else { t.get(11..13).unwrap_or("").to_string() },
+        Hour {
+            label: if is_now { "Şimdi".into() } else { t.get(11..13).unwrap_or("").to_string() },
             temp: f(&h["temperature_2m"][i]),
+            feels: f(&h["apparent_temperature"][i]),
+            humidity: f(&h["relative_humidity_2m"][i]),
+            wind: f(&h["wind_speed_10m"][i]),
             code: h["weather_code"][i].as_i64().unwrap_or(3) as i32,
             day: h["is_day"][i].as_i64().unwrap_or(1) == 1,
             pop: f(&h["precipitation_probability"][i]),
-        });
+            day_idx: (i / 24) as u8,
+        }
+    };
+    for i in start..(start + 24).min(times.len()) {
+        w.hours.push(mk_hour(i, i == start));
+    }
+    for i in (0..times.len()).step_by(3) {
+        w.all_hours.push(mk_hour(i, false));
     }
     for i in start..(start + 6).min(times.len()) {
         let code = h["weather_code"][i].as_i64().unwrap_or(0) as i32;
@@ -167,12 +189,18 @@ fn parse(place: &str, d: &Value) -> Option<Weather> {
                     .map(|d| GUN[chrono::Datelike::weekday(&d).num_days_from_monday() as usize].to_string())
                     .unwrap_or_default()
             };
+            let hhmm = |v: &Value| v.as_str().and_then(|s| s.get(11..16)).unwrap_or("").to_string();
             w.days.push(Day {
                 label,
                 code: dd["weather_code"][i].as_i64().unwrap_or(3) as i32,
                 max: f(&dd["temperature_2m_max"][i]),
                 min: f(&dd["temperature_2m_min"][i]),
                 pop: f(&dd["precipitation_probability_max"][i]),
+                wind: f(&dd["wind_speed_10m_max"][i]),
+                uv: f(&dd["uv_index_max"][i]),
+                rain: f(&dd["precipitation_sum"][i]),
+                sunrise: hhmm(&dd["sunrise"][i]),
+                sunset: hhmm(&dd["sunset"][i]),
             });
         }
     }

@@ -230,6 +230,7 @@ struct Tray {
     shown: f32,
     edge: i32,
     st_wifi: Option<bool>,
+    st_net: u8,
     st_bat: Option<(u8, bool)>,
     st_vol: Option<(f32, bool)>,
     st_unread: usize,
@@ -481,7 +482,7 @@ fn recent_files() -> Vec<Recent> {
         .filter(|e| e.path().extension().map(|x| x.eq_ignore_ascii_case("lnk")).unwrap_or(false))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
-    lnks.sort_by(|a, b| b.0.cmp(&a.0));
+    lnks.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut out = Vec::new();
     for (t, p) in lnks.into_iter().take(40) {
         let Some(target) = resolve_lnk(&p.to_string_lossy()) else { continue };
@@ -584,7 +585,7 @@ fn known_path(p: &str) -> String {
         ("{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}", env("ProgramFiles(x86)")),
         ("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}", format!("{win}\\System32")),
         ("{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}", format!("{win}\\SysWOW64")),
-        ("{F38BF404-1D43-42F2-9305-67DE0B28FC23}", win.clone()),
+        ("{F38BF404-1D43-42F2-9305-67DE0B28FC23}", win),
     ];
     for (g, real) in map {
         if let Some(rest) = p.strip_prefix(g) {
@@ -981,7 +982,7 @@ impl Tray {
             let _ = SetTimer(h, T_TICK, 1000, None);
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         }
-        Some(Tray { hwnd: h, gfx, size: (Self::W, Self::H), scale: 1.0, rect_px: RECT::default(), mouse: None, tracking: false, zones: Vec::new(), hv: [0.0; 6], last: String::new(), shown: 1.0, edge: 0, st_wifi: None, st_bat: None, st_vol: None, st_unread: 0, vol: crate::platform::Volume::new() })
+        Some(Tray { hwnd: h, gfx, size: (Self::W, Self::H), scale: 1.0, rect_px: RECT::default(), mouse: None, tracking: false, zones: Vec::new(), hv: [0.0; 6], last: String::new(), shown: 1.0, edge: 0, st_wifi: None, st_net: 0, st_bat: None, st_vol: None, st_unread: 0, vol: crate::platform::Volume::new() })
     }
 
     fn place(&mut self, o: &Opts) {
@@ -1020,8 +1021,15 @@ impl Tray {
         let hz = self.mouse.and_then(|m| self.zone_at(m));
         let k = 1.0 - (-dt * 16.0).exp();
         let mut moving = false;
+        let grp_hot = matches!(hz, Some(0..=2));
         for (i, v) in self.hv.iter_mut().enumerate() {
-            let target = if hz == Some(i as u8) { 1.0 } else { 0.0 };
+            let target = if i <= 2 {
+                if grp_hot { 1.0 } else { 0.0 }
+            } else if hz == Some(i as u8) {
+                1.0
+            } else {
+                0.0
+            };
             let nv = *v + (target - *v) * k;
             *v = if (nv - target).abs() < 0.01 { target } else { nv };
             moving |= *v != target;
@@ -1031,7 +1039,8 @@ impl Tray {
 
     fn refresh_status(&mut self, shared: &Arc<Shared>) {
         self.st_wifi = shared.quick.lock().unwrap().wifi;
-        self.st_bat = crate::platform::battery().map(|(p, c)| (p, c));
+        self.st_net = crate::sysmon::net_kind();
+        self.st_bat = crate::platform::battery();
         self.st_vol = self.vol.get();
         self.st_unread = {
             let seen = *shared.winnotif_seen.lock().unwrap();
@@ -1042,8 +1051,8 @@ impl Tray {
     fn draw(&mut self, shared: &Arc<Shared>, o: &Opts, force: bool) {
         let _ = shared;
         let now = chrono::Local::now();
-        let (wifi_st, bat, vol, unread) = (self.st_wifi, self.st_bat, self.st_vol, self.st_unread);
-        let key = format!("{}{:?}{:?}{:?}{}{:?}", now.format("%H:%M%d"), wifi_st, bat, vol.map(|v| (v.0 * 100.0) as i32 + v.1 as i32 * 1000), unread, self.hv);
+        let (wifi_st, net_k, bat, vol, unread) = (self.st_wifi, self.st_net, self.st_bat, self.st_vol, self.st_unread);
+        let key = format!("{}{:?}{}{:?}{:?}{}{:?}", now.format("%H:%M%d"), wifi_st, net_k, bat, vol.map(|v| (v.0 * 100.0) as i32 + v.1 as i32 * 1000), unread, self.hv);
         if !force && key == self.last {
             return;
         }
@@ -1069,10 +1078,11 @@ impl Tray {
         g.icon('\u{E70E}', cr0, 13.0, rgba(text, 0.85));
         zones.push((cr0, 5));
         x += 36.0;
-        let wifi = match wifi_st {
-            Some(true) => '\u{E701}',
-            Some(false) => '\u{EB55}',
-            None => '\u{E839}',
+        let wifi = match (net_k, wifi_st) {
+            (2, _) => '\u{E839}',
+            (1, _) => '\u{E701}',
+            (_, Some(false)) => '\u{EB55}',
+            _ => '\u{E774}',
         };
         let vi = match vol {
             Some((_, true)) | Some((0.0, _)) => '\u{E74F}',
@@ -1086,16 +1096,20 @@ impl Tray {
             let p = p as u32;
             icons.push((bi, if p <= 20 && !ch { [0.95, 0.3, 0.3] } else { text }, 2));
         }
-        for (ic, col, z) in icons {
-            let r = zr(x, 32.0);
-            let a = hv[z as usize];
-            if a > 0.01 {
-                g.fill_rr(r, 9.0, rgba(text, 0.10 * a));
-            }
-            g.icon(ic, r, 17.0, rgba(col, 0.88 + 0.12 * a));
-            zones.push((r, z));
-            x += 32.0;
+        let step_ic = 28.0;
+        let grp_r = zr(x, icons.len() as f32 * step_ic + 8.0);
+        let ga = hv[0].max(hv[1]).max(hv[2]);
+        if ga > 0.01 {
+            g.fill_rr(grp_r, 9.0, rgba(text, 0.10 * ga));
         }
+        let mut ix = x + 4.0;
+        for (ic, col, z) in icons {
+            let r = zr(ix, step_ic);
+            g.icon(ic, r, 16.5, rgba(col, 0.88 + 0.12 * ga));
+            zones.push((r, z));
+            ix += step_ic;
+        }
+        x = grp_r.right + 2.0;
         let bell_w = 40.0;
         let cr = zr(x + 2.0, w - x - bell_w - 14.0);
         if hv[3] > 0.01 {
@@ -1165,7 +1179,7 @@ impl Pop {
     fn refresh_cache(&mut self) {
         self.c_nl = crate::quick2::night_light();
         self.c_vol = self.vol.get();
-        self.c_bat = crate::platform::battery().map(|(p, c)| (p, c));
+        self.c_bat = crate::platform::battery();
     }
 
     fn hide(&mut self) {
@@ -1583,9 +1597,10 @@ impl Pop {
             self.draw_app_icon(&a.path, &a.name, inset(r, 11.0), o);
             self.hits.push((r, Act::TrayApp(i)));
         }
-        let label = hovered.unwrap_or_else(|| "Sol tık: aç · Sağ tık: kapat".into());
-        self.gfx.line(0.0, h - 34.0, w, h - 34.0, rgba(text, 0.08), 1.0);
-        self.gfx.text(&label, rect(12.0, h - 34.0, w - 24.0, 34.0), 11.0, 500, rgba(text, 0.65), Align::Center);
+        if let Some(label) = hovered {
+            self.gfx.line(0.0, h - 34.0, w, h - 34.0, rgba(text, 0.08), 1.0);
+            self.gfx.text(&label, rect(12.0, h - 34.0, w - 24.0, 34.0), 11.0, 500, rgba(text, 0.65), Align::Center);
+        }
     }
 
     fn start_item_menu(&mut self, a: Act) {
@@ -1789,7 +1804,11 @@ impl Pop {
                 self.art = None;
             }
             match &self.art {
-                Some((_, b)) => self.gfx.image_rr(b, ar, 10.0),
+                Some((_, b)) => {
+                    let sz = unsafe { b.GetSize() };
+                    let s = sz.width.min(sz.height);
+                    self.gfx.image_rr_src(b, ar, 10.0, Some(rect((sz.width - s) / 2.0, (sz.height - s) / 2.0, s, s)));
+                }
                 None => {
                     self.gfx.fill_rr(ar, 10.0, rgba(o.slider, 0.7));
                     self.gfx.icon('\u{E8D6}', ar, 20.0, rgba([1.0; 3], 0.95));

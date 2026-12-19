@@ -53,7 +53,15 @@ impl Usage {
             }
         }
         let mut v: Vec<Row> = sum.into_iter().map(|(k, t)| Row { name: crate::audio::friendly(&k), key: k, fg: t[0], bg: t[1] }).collect();
-        v.sort_by(|a, b| b.fg.cmp(&a.fg).then(b.bg.cmp(&a.bg)));
+        v.sort_by(|a, b| {
+            (b.fg / 60)
+                .cmp(&(a.fg / 60))
+                .then((b.fg > 0).cmp(&(a.fg > 0)))
+                .then((b.bg / 60).cmp(&(a.bg / 60)))
+                .then((b.bg > 0).cmp(&(a.bg > 0)))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.key.cmp(&b.key))
+        });
         v
     }
 

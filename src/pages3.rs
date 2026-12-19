@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 
 pub const ID_ICS: u32 = 41;
 const S_APPVOL: u32 = 300;
+const SC_MIXER: u32 = 221;
 
 pub const SERVICES: [(&str, &str, Option<&str>, &str, u32, bool); 7] = [
     ("YouTube Music", "https://music.youtube.com/", None, "music.youtube.com", 0xFF0033, false),
@@ -142,8 +143,13 @@ impl App {
             self.gfx.text("Şu an ses çıkaran bir uygulama yok.", lr, 12.5, 500, th.muted(1.0), Align::Center);
         } else {
             let rowh = 40.0;
-            for (i, a) in apps.iter().enumerate().take(((list_h + 4.0) / (rowh + 4.0)) as usize) {
-                let r = rect(lr.left, lr.top + i as f32 * (rowh + 4.0), lr.right - lr.left, rowh);
+            let step = rowh + 4.0;
+            let off = self.begin_scroll(SC_MIXER, lr);
+            for (i, a) in apps.iter().enumerate() {
+                let r = rect(lr.left, lr.top + i as f32 * step - off, lr.right - lr.left - 12.0, rowh);
+                if r.bottom < lr.top || r.top > lr.bottom {
+                    continue;
+                }
                 self.gfx.fill_rr(r, 12.0, th.ov(if a.active { 0.07 } else { 0.04 }));
                 if a.active {
                     self.gfx.circle(r.left + 12.0, r.top + rowh / 2.0, 3.0, rgba(GREEN, 1.0));
@@ -163,6 +169,7 @@ impl App {
                 }
                 self.gfx.text(&format!("{:.0}", a.vol * 100.0), rect(r.right - 48.0, r.top, 36.0, rowh), 12.0, 650, th.muted(1.0), Align::Right);
             }
+            self.end_scroll(SC_MIXER, lr, apps.len() as f32 * step);
         }
         let oy = b.bottom - 76.0;
         self.gfx.text("Ses çıkışı", rect(b.left + 2.0, oy, 200.0, 20.0), 11.0, 700, th.muted(1.0), Align::Left);
@@ -296,85 +303,10 @@ impl App {
         true
     }
 
-    pub fn set_features(&mut self, r: Rect) -> f32 {
+    pub fn set_hide_apps(&mut self, r: Rect, y0: f32) -> f32 {
         let th = self.th;
         let w = r.right - r.left;
-        let mut y = r.top;
-        let before = (self.cfg.wall_accent, self.cfg.hide_in_capture, self.cfg.notch);
-        self.section(r.left, y, w, "GÖRÜNÜM");
-        y += 24.0;
-        y += self.toggles(
-            r,
-            y,
-            &[
-                ("Çentik görünümü (ekranın üstündeyken)", |c| &mut c.notch),
-                ("Müzikte albüm kapağı renkleri", |c| &mut c.art_colors),
-                ("Renkleri duvar kağıdından otomatik al (ada, dock, köşe, kutular)", |c| &mut c.wall_accent),
-                ("Şarj takılınca animasyon", |c| &mut c.charge_anim),
-            ],
-        );
-        y += 8.0;
-        self.section(r.left, y, w, "KÜÇÜK ADADA GÖSTER");
-        y += 24.0;
-        y += self.toggles(
-            r,
-            y,
-            &[
-                ("Ses ve parlaklık değişimi", |c| &mut c.osd),
-                ("Caps Lock ve klavye düzeni", |c| &mut c.key_notices),
-                ("Mikrofon/kamera kullanımı", |c| &mut c.privacy_dots),
-                ("İndirme, kopyalama, arşiv ilerlemesi", |c| &mut c.show_jobs),
-                ("Oyunlarda FPS (gizlenmek yerine)", |c| &mut c.game_fps),
-            ],
-        );
-        if self.cfg.game_fps {
-            let st = crate::fps::STATE.load(Ordering::Relaxed);
-            let (msg, col) = match st {
-                1 => ("FPS ölçümü çalışıyor", GREEN),
-                2 => ("FPS için izin gerekiyor (bir kez, sonra oturumu kapatıp aç)", ORANGE),
-                3 => ("FPS ölçümü başlatılamadı", RED),
-                _ => ("Oyun tam ekran açılınca başlar", th.accent),
-            };
-            let rr = rect(r.left, y, w, 38.0);
-            self.gfx.fill_rr(rr, 12.0, th.ov(0.04));
-            self.gfx.circle(rr.left + 14.0, y + 19.0, 4.0, rgba(col, 1.0));
-            self.gfx.text(msg, rect(rr.left + 26.0, y, w - 150.0, 38.0), 11.5, 500, th.text(0.9), Align::Left);
-            if st != 1 && self.button(rect(rr.right - 112.0, y + 5.0, 106.0, 28.0), "İzin ver", Btn::Normal) {
-                crate::fps::request_permission();
-            }
-            y += 46.0;
-        }
-        y += 8.0;
-        self.section(r.left, y, w, "DAVRANIŞ");
-        y += 24.0;
-        y += self.toggles(
-            r,
-            y,
-            &[
-                ("Fareyle başka ekrana geç", |c| &mut c.follow_mouse),
-                ("Konumu kilitle", |c| &mut c.pos_locked),
-                ("Ekran görüntüsü ve kayıtlarda gizle", |c| &mut c.hide_in_capture),
-                ("Ekran kaydında sistem sesi", |c| &mut c.rec_audio),
-            ],
-        );
-        if before.0 != self.cfg.wall_accent {
-            if self.cfg.wall_accent {
-                self.cfg.accent = None;
-                self.cfg.wall_color = crate::extras::wallpaper_color();
-            }
-            self.save_cfg();
-        }
-        if before.1 != self.cfg.hide_in_capture {
-            self.apply_capture_affinity();
-        }
-        if before.2 != self.cfg.notch {
-            if self.cfg.notch {
-                self.center_top();
-            } else {
-                self.place_window();
-            }
-        }
-        y += 8.0;
+        let mut y = y0;
         self.section(r.left, y, w, "BU UYGULAMALAR ÖNDEYKEN GİZLEN");
         y += 24.0;
         if self.running_apps.0.map(|t| t.elapsed().as_secs() > 4).unwrap_or(true) {
@@ -407,9 +339,15 @@ impl App {
             }
             self.save_cfg();
         }
-        y += 38.0;
-        self.gfx.text("Açık pencerelerden seçebilirsin; seçili olanlar işaretli.", rect(r.left + 2.0, y, w, 18.0), 10.5, 500, th.muted(0.8), Align::Left);
-        y += 30.0;
+        y += 36.0;
+        self.gfx.text("Açık pencerelerden seçebilirsin; seçili olanlar öndeyken ada gizlenir.", rect(r.left + 2.0, y, w, 18.0), 10.5, 500, th.muted(0.8), Align::Left);
+        y + 22.0 - y0
+    }
+
+    pub fn set_calendar(&mut self, r: Rect, y0: f32) -> f32 {
+        let th = self.th;
+        let w = r.right - r.left;
+        let mut y = y0;
         self.section(r.left, y, w, "TAKVİM (GOOGLE / OUTLOOK)");
         y += 24.0;
         if self.edit_text(ID_ICS).is_empty() && !self.cfg.ics_url.is_empty() && self.ui.focus != Some(ID_ICS) {
@@ -434,7 +372,7 @@ impl App {
             _ => "Google Takvim › Ayarlar › Takvimi entegre et › \"iCal biçiminde gizli adres\". Outlook: Takvimi yayımla › ICS.".into(),
         };
         self.gfx.text(&info, rect(r.left + 2.0, y, w, 34.0), 10.5, 500, th.muted(0.9), Align::Left);
-        y + 40.0 - r.top
+        y + 40.0 - y0
     }
 
     pub fn set_check(&mut self, r: Rect) -> f32 {
@@ -455,19 +393,17 @@ impl App {
             let c = self.shared.calendar.lock().unwrap();
             (c.loaded, c.error.clone(), c.events.len())
         };
-        let fps = crate::fps::STATE.load(Ordering::Relaxed);
         let langs = ocr_langs();
         let rows: Vec<(&str, u8, String)> = vec![
-            ("İnternet", if w_loaded && !w_err { 0 } else if w_loaded { 1 } else { 1 }, if w_loaded && !w_err { "Bağlı".into() } else { "Hava verisi alınamadı (bağlantı?)".into() }),
+            ("İnternet", if w_loaded && !w_err { 0 } else { 1 }, if w_loaded && !w_err { "Bağlı".into() } else { "Hava verisi alınamadı (bağlantı?)".into() }),
             ("Medya", if media_on { 0 } else { 1 }, if media_on { format!("Çalan uygulama: {media_app}") } else { "Şu an çalan bir şey yok".into() }),
             ("CPU sıcaklığı", if sys.cpu_temp.is_some() { 0 } else { 2 }, match sys.cpu_temp { Some(t) => format!("{t:.0}° ({})", sys.cpu_temp_src), None => "Sensör okunamadı (LibreHardwareMonitor açık olmalı)".into() }),
-            ("GPU", if sys.gpu.is_some() { 0 } else { 2 }, match (sys.gpu, sys.gpu_name.is_empty()) { (Some(l), true) => format!("Yük okunuyor · %{l:.0}"), (_, false) => sys.gpu_name.clone(), (None, true) => "Bulunamadı".into() }),
+            ("GPU", if sys.gpu.is_some() { 0 } else { 2 }, match (sys.gpu, sys.gpu_name.is_empty()) { (Some(l), true) => format!("Yük okunuyor · %{l:.0}"), (_, false) => sys.gpu_name, (None, true) => "Bulunamadı".into() }),
             ("Parlaklık", if q.brightness.is_some() { 0 } else { 2 }, if q.brightness.is_some() { "Ayarlanabilir".into() } else { "Bu ekran desteklemiyor (harici monitör)".into() }),
             ("Bluetooth", match q.bt { Some(true) => 0, Some(false) => 1, None => 1 }, match q.bt { Some(true) => format!("Açık · {} cihaz", q.bt_devices.len()), Some(false) => "Kapalı".into(), None => "Henüz bakılmadı (Cihaz sekmesini aç)".into() }),
             ("Gömülü web (WebView2)", if crate::web::available() { 0 } else { 2 }, if crate::web::available() { "Hazır: müzik servisleri ve asistanlar ada içinde açılır".into() } else { "Yüklü değil".into() }),
             ("Ekran kaydı", if crate::tools::capture_supported() { 0 } else { 2 }, if crate::tools::capture_supported() { format!("Destekleniyor · {}", crate::tools::videos_dir().to_string_lossy()) } else { "Bu Windows sürümünde yok".into() }),
             ("Metin okuma (OCR)", if langs.is_empty() { 2 } else { 0 }, if langs.is_empty() { "Windows OCR dili yüklü değil".into() } else { langs.join(", ") }),
-            ("FPS ölçümü", match fps { 1 => 0, 2 | 3 => 1, _ => if self.cfg.game_fps { 1 } else { 2 } }, match fps { 1 => "Çalışıyor".into(), 2 => "İzin gerekiyor (Özellikler'den ver)".into(), 3 => "Başlatılamadı".into(), _ => if self.cfg.game_fps { "Oyun açılınca başlar".into() } else { "Kapalı".into() } }),
             ("Takvim", match cal { (_, Some(_), _) => 1, (true, None, _) => 0, _ => 2 }, match cal { (_, Some(e), _) => e, (true, None, n) => format!("{n} etkinlik"), _ => "Bağlantı eklenmedi".into() }),
             ("Kısayollar", if self.hotkey_name(crate::app::HK_CAPTURE).is_empty() { 1 } else { 0 }, format!("Ekran görüntüsü {} · kayıt {}", self.hotkey_name(crate::app::HK_CAPTURE), self.hotkey_name(crate::app::HK_RECORD))),
         ];
