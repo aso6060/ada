@@ -40,7 +40,10 @@ pub fn grab(r: RECT) -> Option<Shot> {
             return None;
         };
         let old = SelectObject(mdc, bmp);
-        let _ = BitBlt(mdc, 0, 0, w, h, sdc, r.left, r.top, SRCCOPY | CAPTUREBLT);
+        if BitBlt(mdc, 0, 0, w, h, sdc, r.left, r.top, SRCCOPY | CAPTUREBLT).is_err() {
+            let _ = BitBlt(mdc, 0, 0, w, h, sdc, r.left, r.top, SRCCOPY);
+        }
+        let _ = GdiFlush();
         let n = (w * h * 4) as usize;
         let mut px = std::slice::from_raw_parts(bits as *const u8, n).to_vec();
         for p in px.as_chunks_mut::<4>().0 {
@@ -75,15 +78,35 @@ pub fn shots_dir() -> PathBuf {
 }
 
 pub fn save(s: &Shot) -> Option<String> {
+    crate::clip::set_image(s.w, s.h, &s.px);
     let name = chrono::Local::now().format("%Y-%m-%d %H.%M.%S.png");
     let name = format!("{} {name}", crate::i18n::tr("Ekran görüntüsü"));
-    let path = shots_dir().join(name).to_string_lossy().to_string();
+    let path = shots_dir().join(&name).to_string_lossy().to_string();
     if crate::img::save_png(&path, s.w, s.h, &s.px) {
-        crate::clip::set_image(s.w, s.h, &s.px);
-        Some(path)
+        return Some(path);
+    }
+    let fb_dir = crate::config::data_dir().join("EkranGoruntuleri");
+    let _ = std::fs::create_dir_all(&fb_dir);
+    let fb = fb_dir.join(name).to_string_lossy().to_string();
+    if crate::img::save_png(&fb, s.w, s.h, &s.px) {
+        Some(fb)
     } else {
         None
     }
+}
+
+pub fn virtual_rect() -> Option<RECT> {
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        (w > 0 && h > 0).then_some(RECT { left: x, top: y, right: x + w, bottom: y + h })
+    }
+}
+
+pub fn active() -> bool {
+    SNIP.with(|s| s.borrow().is_some())
 }
 
 pub fn recent(n: usize) -> Vec<String> {
@@ -168,6 +191,9 @@ pub fn start_area(owner: HWND, mon: RECT, shot: Shot) {
 }
 
 fn start_layer(owner: HWND, mon: RECT, shot: Shot, pick: bool) {
+    if active() {
+        finish(false);
+    }
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).map(|h| h.into()).unwrap_or_default();
         let class = w!("AdaSnip");
@@ -183,6 +209,8 @@ fn start_layer(owner: HWND, mon: RECT, shot: Shot, pick: bool) {
         let dimpx: Vec<u8> = shot.px.iter().enumerate().map(|(i, b)| if i % 4 == 3 { 255 } else { (*b as u16 * 115 / 255) as u8 }).collect();
         let bright = make_hbitmap(shot.w, shot.h, &shot.px);
         let dim = make_hbitmap(shot.w, shot.h, &dimpx);
+        let w = mon.right - mon.left;
+        let h = mon.bottom - mon.top;
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class,
@@ -190,19 +218,34 @@ fn start_layer(owner: HWND, mon: RECT, shot: Shot, pick: bool) {
             WS_POPUP,
             mon.left,
             mon.top,
-            mon.right - mon.left,
-            mon.bottom - mon.top,
+            w,
+            h,
             None,
             None,
             hinst,
             None,
         ) else {
+            let _ = DeleteObject(bright);
+            let _ = DeleteObject(dim);
+            let _ = PostMessageW(owner, WM_APP_SNIP, WPARAM(pick as usize), LPARAM(0));
             return;
         };
-        SNIP.with(|s| *s.borrow_mut() = Some(Snip { hwnd, owner, shot, bright, dim, start: None, cur: POINT::default(), pick }));
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let mut cpt = POINT::default();
+        let _ = GetCursorPos(&mut cpt);
+        let cur = POINT { x: (cpt.x - mon.left).clamp(0, w - 1), y: (cpt.y - mon.top).clamp(0, h - 1) };
+        SNIP.with(|s| *s.borrow_mut() = Some(Snip { hwnd, owner, shot, bright, dim, start: None, cur, pick }));
+        let fg = GetForegroundWindow();
+        let me = windows::Win32::System::Threading::GetCurrentThreadId();
+        let ft = GetWindowThreadProcessId(fg, None);
+        let att = ft != 0 && ft != me && windows::Win32::System::Threading::AttachThreadInput(me, ft, true).as_bool();
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, mon.left, mon.top, w, h, SWP_SHOWWINDOW);
+        let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
+        if att {
+            let _ = windows::Win32::System::Threading::AttachThreadInput(me, ft, false);
+        }
+        let _ = UpdateWindow(hwnd);
     }
 }
 
@@ -268,7 +311,8 @@ extern "system" fn snip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 finish(true);
                 LRESULT(0)
             }
-            WM_RBUTTONUP => {
+            WM_RBUTTONDOWN | WM_RBUTTONUP | WM_CANCELMODE => {
+                let _ = ReleaseCapture();
                 finish(false);
                 LRESULT(0)
             }

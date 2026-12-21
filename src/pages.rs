@@ -1170,54 +1170,69 @@ impl App {
                 let cd = &self.cds[idx];
                 (cd.id, cd.remaining(), cd.total, cd.done_at.is_some(), cd.running())
             };
+            let body = rect(c.left, sy + sh + 10.0, c.right - c.left, c.bottom - (sy + sh + 10.0));
+            const SC_TIMER: u32 = 222;
+            let off = self.begin_scroll(SC_TIMER, body);
+            let inner_w = body.right - body.left - 12.0;
+            let bmid = body.left + inner_w / 2.0;
+            let mut y = body.top - off;
+
             if running || done {
+                let card_h = 266.0;
+                let card = rect(body.left, y, inner_w, card_h);
+                self.soft_card(card);
                 if self.cds.len() > 1 {
-                    self.gfx.text(&format!("Zamanlayıcı #{id}"), rect(c.left, c.top + 78.0, c.right - c.left, 18.0), 11.5, 650, th.muted(0.9), Align::Center);
+                    self.gfx.text(&format!("Zamanlayıcı #{id}"), rect(card.left, card.top + 12.0, inner_w, 18.0), 11.5, 650, th.muted(0.9), Align::Center);
                 }
                 let big = if done { "00:00".to_string() } else { crate::stores::fmt_clock(rem, false) };
                 let col = if done { rgba(th.t.accent2, 0.6 + 0.4 * (self.t * 5.0).sin().abs()) } else { th.text(1.0) };
-                self.gfx.text(&big, rect(c.left, c.top + 98.0, c.right - c.left, 64.0), 56.0, 750, col, Align::Center);
+                self.gfx.text(&big, rect(card.left, card.top + 32.0, inner_w, 64.0), 54.0, 750, col, Align::Center);
                 let frac = if total > 0.0 { (rem / total) as f32 } else { 0.0 };
-                self.bar_col(rect(mid - 190.0, c.top + 174.0, 380.0, 7.0), frac, th.accent);
+                self.bar_col(rect(bmid - 190.0, card.top + 106.0, 380.0, 7.0), frac, th.accent);
 
                 let adds: [(f64, &str); 4] = [(10.0, "+10 sn"), (30.0, "+30 sn"), (60.0, "+1 dk"), (300.0, "+5 dk")];
-                let aw = 78.0;
-                let mut ax = mid - (4.0 * aw + 3.0 * 8.0) / 2.0;
+                let aw = 82.0;
+                let mut ax = bmid - (4.0 * aw + 3.0 * 8.0) / 2.0;
                 for (s, label) in adds {
-                    if self.button(rect(ax, c.top + 206.0, aw, 32.0), label, Btn::Normal) {
+                    if self.button(rect(ax, card.top + 132.0, aw, 30.0), label, Btn::Normal) {
                         self.cds[idx].add(s);
                     }
                     ax += aw + 8.0;
                 }
 
-                let cy = c.top + 296.0;
-                if self.round_btn(mid - 78.0, cy, 22.0, '\u{E72C}', false) {
+                let cy = card.top + 214.0;
+                if self.round_btn(bmid - 78.0, cy, 22.0, '\u{E72C}', false) {
                     self.cds[idx].reset();
                 }
-                if self.round_btn(mid, cy, 30.0, if running { I_PAUSE } else { I_PLAY }, true) {
+                if self.round_btn(bmid, cy, 28.0, if running { I_PAUSE } else { I_PLAY }, true) {
                     self.cds[idx].toggle();
                 }
-                if self.round_btn(mid + 78.0, cy, 22.0, '\u{E710}', false) {
+                if self.round_btn(bmid + 78.0, cy, 22.0, '\u{E710}', false) {
                     self.cds[idx].add(60.0);
                 }
-                self.tip(rect(mid + 56.0, cy - 22.0, 44.0, 44.0), "1 dakika ekle");
-                self.tip(rect(mid - 100.0, cy - 22.0, 44.0, 44.0), "Sıfırla");
+                self.tip(rect(bmid + 56.0, cy - 22.0, 44.0, 44.0), "1 dakika ekle");
+                self.tip(rect(bmid - 100.0, cy - 22.0, 44.0, 44.0), "Sıfırla");
+                y += card_h + 12.0;
             } else {
                 let tot = rem.round().max(0.0) as u32;
                 let mut hh = (tot / 3600).min(23);
                 let mut mm = (tot / 60) % 60;
                 let mut ss = tot % 60;
 
+                let card_h = 342.0;
+                let card = rect(body.left, y, inner_w, card_h);
+                self.soft_card(card);
+
                 let dw = 104.0;
-                let dh = 144.0;
-                let gap = 28.0;
-                let x0 = mid - (3.0 * dw + 2.0 * gap) / 2.0;
-                let dy = c.top + 82.0;
+                let dh = 136.0;
+                let gap = 24.0;
+                let x0 = bmid - (3.0 * dw + 2.0 * gap) / 2.0;
+                let dy = card.top + 14.0;
 
                 let dh_d = self.timer_drum(rect(x0, dy, dw, dh), "SAAT", hh, 24);
-                self.gfx.text(":", rect(x0 + dw, dy + 44.0, gap, 50.0), 32.0, 700, th.muted(0.75), Align::Center);
+                self.gfx.text(":", rect(x0 + dw, dy + 40.0, gap, 50.0), 32.0, 700, th.muted(0.75), Align::Center);
                 let dm_d = self.timer_drum(rect(x0 + dw + gap, dy, dw, dh), "DAKİKA", mm, 60);
-                self.gfx.text(":", rect(x0 + 2.0 * dw + gap, dy + 44.0, gap, 50.0), 32.0, 700, th.muted(0.75), Align::Center);
+                self.gfx.text(":", rect(x0 + 2.0 * dw + gap, dy + 40.0, gap, 50.0), 32.0, 700, th.muted(0.75), Align::Center);
                 let ds_d = self.timer_drum(rect(x0 + 2.0 * (dw + gap), dy, dw, dh), "SANİYE", ss, 60);
 
                 if dh_d != 0 || dm_d != 0 || ds_d != 0 {
@@ -1233,11 +1248,11 @@ impl App {
 
                 let presets: [(f64, &str); 6] = [(1.0, "1 dk"), (5.0, "5 dk"), (10.0, "10 dk"), (15.0, "15 dk"), (25.0, "25 dk"), (60.0, "1 saat")];
                 let pw = 74.0;
-                let mut x = mid - (6.0 * pw + 5.0 * 8.0) / 2.0;
-                let py = dy + dh + 28.0;
+                let mut x = bmid - (6.0 * pw + 5.0 * 8.0) / 2.0;
+                let py = dy + dh + 26.0;
                 for (m, label) in presets {
                     let sel = (rem - m * 60.0).abs() < 0.5 && rem > 0.0;
-                    if self.button(rect(x, py, pw, 30.0), label, Btn::Chip(sel)) {
+                    if self.button(rect(x, py, pw, 28.0), label, Btn::Chip(sel)) {
                         self.cds[idx].start(m * 60.0);
                     }
                     x += pw + 8.0;
@@ -1245,8 +1260,8 @@ impl App {
 
                 let incs: [(f64, &str); 4] = [(10.0, "+10 sn"), (30.0, "+30 sn"), (60.0, "+1 dk"), (300.0, "+5 dk")];
                 let iw = 82.0;
-                let mut ix = mid - (5.0 * iw + 4.0 * 8.0) / 2.0;
-                let iy = py + 36.0;
+                let mut ix = bmid - (5.0 * iw + 4.0 * 8.0) / 2.0;
+                let iy = py + 34.0;
                 for (s, label) in incs {
                     if self.button(rect(ix, iy, iw, 28.0), label, Btn::Normal) {
                         let ns = (rem.round() + s).min(23.0 * 3600.0 + 59.0 * 60.0 + 59.0);
@@ -1264,8 +1279,8 @@ impl App {
                     cd.done_at = None;
                 }
 
-                let cy = iy + 60.0;
-                if self.round_btn(mid - 78.0, cy, 22.0, '\u{E72C}', false) {
+                let cy = iy + 62.0;
+                if self.round_btn(bmid - 78.0, cy, 22.0, '\u{E72C}', false) {
                     let cd = &mut self.cds[idx];
                     if (cd.left - cd.total).abs() > 0.5 && cd.total > 0.0 {
                         cd.reset();
@@ -1275,29 +1290,86 @@ impl App {
                         cd.done_at = None;
                     }
                 }
-                if self.round_btn(mid, cy, 30.0, I_PLAY, true) && self.cds[idx].left >= 1.0 {
+                if self.round_btn(bmid, cy, 28.0, I_PLAY, true) && self.cds[idx].left >= 1.0 {
                     let l = self.cds[idx].left.round();
                     self.cds[idx].start(l);
                 }
-                if self.round_btn(mid + 78.0, cy, 22.0, '\u{E710}', false) {
+                if self.round_btn(bmid + 78.0, cy, 22.0, '\u{E710}', false) {
                     let ns = (rem.round() + 60.0).min(23.0 * 3600.0 + 59.0 * 60.0 + 59.0);
                     let cd = &mut self.cds[idx];
                     cd.left = ns;
                     cd.total = ns;
                     cd.done_at = None;
                 }
-                self.tip(rect(mid + 56.0, cy - 22.0, 44.0, 44.0), "1 dakika ekle");
-                self.tip(rect(mid - 100.0, cy - 22.0, 44.0, 44.0), "Sıfırla");
+                self.tip(rect(bmid + 56.0, cy - 22.0, 44.0, 44.0), "1 dakika ekle");
+                self.tip(rect(bmid - 100.0, cy - 22.0, 44.0, 44.0), "Sıfırla");
 
                 self.gfx.text(
                     "Rakamların üstünde tekerleği çevir veya okları kullan",
-                    rect(c.left, c.bottom - 20.0, c.right - c.left, 18.0),
-                    11.0,
+                    rect(card.left, card.bottom - 20.0, inner_w, 16.0),
+                    10.5,
                     400,
-                    th.muted(0.75),
+                    th.muted(0.72),
                     Align::Center,
                 );
+                y += card_h + 12.0;
             }
+
+            if self.cds.len() > 1 {
+                self.gfx.text("DİĞER ZAMANLAYICILAR", rect(body.left + 4.0, y, inner_w, 18.0), 10.5, 700, th.muted(0.85), Align::Left);
+                y += 22.0;
+                let others: Vec<(usize, u32, f64, f64, bool, bool)> = self
+                    .cds
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != idx)
+                    .map(|(i, cd)| (i, cd.id, cd.remaining(), cd.total, cd.running(), cd.done_at.is_some()))
+                    .collect();
+                let mut switch_to = None;
+                let mut toggle_i = None;
+                let mut del_i = None;
+                for (i, oid, orem, otot, orun, odone) in others {
+                    let rr = rect(body.left, y, inner_w, 44.0);
+                    let hov = self.mouse_in(rr);
+                    self.gfx.fill_rr(rr, 12.0, th.ov(if hov { 0.09 } else { 0.05 }));
+                    let dcol = if odone {
+                        rgba(th.t.accent2, 0.55 + 0.45 * (self.t * 5.0).sin().abs())
+                    } else if orun {
+                        rgba(GREEN, 1.0)
+                    } else {
+                        th.muted(0.45)
+                    };
+                    self.gfx.circle(rr.left + 16.0, rr.top + 22.0, 4.0, dcol);
+                    self.gfx.text(&format!("Zamanlayıcı #{oid}"), rect(rr.left + 28.0, rr.top, 130.0, 44.0), 12.0, 650, th.text(0.95), Align::Left);
+                    let frac = if otot > 0.0 { (orem / otot) as f32 } else { 0.0 };
+                    self.bar_col(rect(rr.left + 164.0, rr.top + 19.0, (inner_w - 340.0).max(60.0), 6.0), frac, if orun { th.accent } else { th.t.muted });
+                    let t_s = if odone { "Bitti".to_string() } else { crate::stores::fmt_clock(orem, false) };
+                    self.gfx.text(&t_s, rect(rr.right - 164.0, rr.top, 82.0, 44.0), 13.0, 700, if odone { rgba(th.t.accent2, 1.0) } else { th.text(1.0) }, Align::Right);
+                    if self.icon_button(rect(rr.right - 74.0, rr.top + 7.0, 30.0, 30.0), if orun { I_PAUSE } else { I_PLAY }, Btn::Normal) {
+                        toggle_i = Some(i);
+                    }
+                    if self.icon_button(rect(rr.right - 38.0, rr.top + 7.0, 30.0, 30.0), '\u{E711}', Btn::Ghost) {
+                        del_i = Some(i);
+                    }
+                    self.hot(rr, 0, HotKind::Button);
+                    if self.take_click(rr) {
+                        switch_to = Some(i);
+                    }
+                    y += 50.0;
+                }
+                if let Some(i) = del_i {
+                    self.remove_timer(i);
+                } else if let Some(i) = toggle_i {
+                    if let Some(cd) = self.cds.get_mut(i) {
+                        if cd.left >= 1.0 || cd.running() {
+                            cd.toggle();
+                        }
+                    }
+                } else if let Some(i) = switch_to {
+                    self.cd_idx = i;
+                }
+            }
+            self.end_scroll(SC_TIMER, body, (y + off) - body.top + 4.0);
         } else {
             let el = self.sw.elapsed();
             let running = self.sw.start.is_some();

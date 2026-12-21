@@ -157,7 +157,7 @@ impl Default for Config {
             web_service: String::new(),
             clip_secret_keep: true,
             idle_mode: 0,
-            shrink_maximized: false,
+            shrink_maximized: true,
             space_preview: true,
             win_notifs: true,
             shelf_move: false,

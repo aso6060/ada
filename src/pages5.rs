@@ -135,6 +135,40 @@ impl App {
         crate::config::save_json("bildirim_okundu.json", &now);
     }
 
+    pub fn update_over_max(&mut self) {
+        self.over_max = if !self.cfg.shrink_maximized {
+            false
+        } else {
+            unsafe {
+                let fg = GetForegroundWindow();
+                if fg.0.is_null() || fg == self.hwnd {
+                    false
+                } else {
+                    let mut r = RECT::default();
+                    let _ = GetWindowRect(fg, &mut r);
+                    let mon = crate::platform::monitor_rect_at(self.anchor.0, self.anchor.1);
+                    let on_mon = r.left < mon.right && r.right > mon.left && r.bottom > mon.top && r.top < mon.bottom;
+                    if !on_mon {
+                        false
+                    } else if IsZoomed(fg).as_bool() && r.top <= mon.top + 8 {
+                        true
+                    } else {
+                        let mut pid = 0u32;
+                        GetWindowThreadProcessId(fg, Some(&mut pid));
+                        crate::audio::process_name(pid)
+                            .map(|p| {
+                                matches!(
+                                    p.to_lowercase().as_str(),
+                                    "brave" | "chrome" | "opera" | "opera_gx" | "msedge" | "firefox" | "vivaldi" | "arc" | "zen" | "chromium" | "thorium" | "waterfox" | "librewolf" | "floorp" | "browser" | "yandex" | "comet"
+                                )
+                            })
+                            .unwrap_or(false)
+                    }
+                }
+            }
+        };
+    }
+
     pub fn tick_new(&mut self) {
         if self.cfg.wall_accent {
             use std::sync::atomic::AtomicU32;
@@ -151,17 +185,7 @@ impl App {
                 }
             }
         }
-        self.over_max = unsafe {
-            let fg = GetForegroundWindow();
-            if fg.0.is_null() || fg == self.hwnd || !IsZoomed(fg).as_bool() {
-                false
-            } else {
-                let mut r = RECT::default();
-                let _ = GetWindowRect(fg, &mut r);
-                let mon = crate::platform::monitor_rect_at(self.anchor.0, self.anchor.1);
-                r.left < mon.right && r.right > mon.left && r.top <= mon.top + 8 && r.bottom > mon.top
-            }
-        };
+        self.update_over_max();
         if crate::preview::OPEN.load(Ordering::Acquire) && !crate::preview::shell_has_focus() {
             crate::preview::close();
         }

@@ -85,10 +85,21 @@ struct Dock {
     asleep: bool,
 }
 
+struct ThumbCard {
+    id: isize,
+    win: HWND,
+    card: RECT,
+    close: RECT,
+    title: String,
+}
+
 struct Thumb {
     hwnd: HWND,
     item: usize,
-    thumbs: Vec<(isize, HWND, RECT)>,
+    scale: f32,
+    hover_card: Option<usize>,
+    hover_close: Option<usize>,
+    cards: Vec<ThumbCard>,
 }
 
 thread_local! {
@@ -321,9 +332,46 @@ fn icon_pixels(icon: HICON, sz: i32) -> Option<Vec<u8>> {
         let _ = DeleteDC(dc);
         let mut px = px;
         if px.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
-            for p in px.as_chunks_mut::<4>().0 {
-                if p[0] | p[1] | p[2] != 0 {
-                    p[3] = 255;
+            let mut ii = ICONINFO::default();
+            let mut used_mask = false;
+            if GetIconInfo(icon, &mut ii).is_ok() {
+                if !ii.hbmMask.is_invalid() {
+                    let mdc = CreateCompatibleDC(None);
+                    let mbi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: sz, biHeight: -sz, biPlanes: 1, biBitCount: 32, ..Default::default() },
+                        ..Default::default()
+                    };
+                    let mut mbits: *mut std::ffi::c_void = std::ptr::null_mut();
+                    if let Ok(mbmp) = CreateDIBSection(mdc, &mbi, DIB_RGB_COLORS, &mut mbits, None, 0) {
+                        let mold = SelectObject(mdc, mbmp);
+                        let white = CreateSolidBrush(COLORREF(0x00FFFFFF));
+                        let _ = FillRect(mdc, &RECT { left: 0, top: 0, right: sz, bottom: sz }, white);
+                        let _ = DeleteObject(white);
+                        let _ = DrawIconEx(mdc, 0, 0, icon, sz, sz, 0, None, DI_MASK);
+                        let mpx = std::slice::from_raw_parts(mbits as *const u8, (sz * sz * 4) as usize);
+                        for (p, m) in px.as_chunks_mut::<4>().0.iter_mut().zip(mpx.as_chunks::<4>().0.iter()) {
+                            if m[0] == 0 && m[1] == 0 && m[2] == 0 {
+                                p[3] = 255;
+                            }
+                        }
+                        used_mask = true;
+                        SelectObject(mdc, mold);
+                        let _ = DeleteObject(mbmp);
+                    }
+                    let _ = DeleteDC(mdc);
+                }
+                if !ii.hbmMask.is_invalid() {
+                    let _ = DeleteObject(ii.hbmMask);
+                }
+                if !ii.hbmColor.is_invalid() {
+                    let _ = DeleteObject(ii.hbmColor);
+                }
+            }
+            if !used_mask {
+                for p in px.as_chunks_mut::<4>().0 {
+                    if p[0] | p[1] | p[2] != 0 {
+                        p[3] = 255;
+                    }
                 }
             }
         }
@@ -352,18 +400,114 @@ fn window_icon(w: HWND) -> HICON {
     }
 }
 
+fn shell_icon_px(path: &str, sz: i32) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let it: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+        let f: IShellItemImageFactory = it.cast().ok()?;
+        let hb = f.GetImage(SIZE { cx: sz, cy: sz }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+        let mut bm = BITMAP::default();
+        GetObjectW(hb, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _));
+        let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+        if w <= 0 || h <= 0 || w > 512 || h > 512 {
+            let _ = DeleteObject(hb);
+            return None;
+        }
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
+            ..Default::default()
+        };
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let dc = CreateCompatibleDC(None);
+        let n = GetDIBits(dc, hb, 0, h as u32, Some(px.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(hb);
+        if n == 0 {
+            return None;
+        }
+        if px.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+            for p in px.as_chunks_mut::<4>().0 {
+                p[3] = 255;
+            }
+        } else if px.as_chunks::<4>().0.iter().any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
+            for p in px.as_chunks_mut::<4>().0 {
+                let a = p[3] as u32;
+                for c in &mut p[..3] {
+                    *c = (*c as u32 * a / 255) as u8;
+                }
+            }
+        }
+        Some((w as u32, h as u32, px))
+    }
+}
+
+fn msix_logo_px(path: &str, sz: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let low = path.to_lowercase();
+    let idx = low.find("\\windowsapps\\")?;
+    let after = &path[idx + "\\windowsapps\\".len()..];
+    let pkg = after.split('\\').next()?;
+    let root = std::path::PathBuf::from(&path[..idx + "\\windowsapps\\".len()]).join(pkg);
+    let wic = crate::img::wic()?;
+    let mut cands: Vec<(i32, std::path::PathBuf)> = Vec::new();
+    for sub in ["Assets", "assets", "Images", "images", ""] {
+        let dir = if sub.is_empty() { root.clone() } else { root.join(sub) };
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.extension().map(|x| x.eq_ignore_ascii_case("png")).unwrap_or(false) {
+                continue;
+            }
+            let n = p.file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let mut score = 0i32;
+            if n.contains("square44x44") || n.contains("applist") {
+                score += 100;
+            } else if n.contains("square150x150") || n.contains("medtile") {
+                score += 70;
+            } else if n.contains("storelogo") || n.contains("logo") || n.contains("icon") {
+                score += 50;
+            } else {
+                continue;
+            }
+            if n.contains("targetsize-48") || n.contains("targetsize-64") || n.contains("scale-200") {
+                score += 30;
+            }
+            if n.contains("altform-unplated") {
+                score += 20;
+            }
+            if n.contains("lightunplated") || n.contains("contrast-white") {
+                score -= 25;
+            }
+            cands.push((score, p));
+        }
+    }
+    cands.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, p) in cands.into_iter().take(6) {
+        if let Some(dec) = crate::img::decode_file(&wic, &p.to_string_lossy(), sz) {
+            return Some(dec);
+        }
+    }
+    None
+}
+
 fn load_icon(gfx: &Gfx, it: &Item) -> Option<ID2D1Bitmap> {
     let sz = 64;
     unsafe {
         let mut icon = HICON::default();
         let mut owned = false;
-        if it.win_icon_first {
-            if let Some(w) = it.wins.first() {
-                icon = window_icon(*w);
+        let find_win_icon = |wins: &[HWND]| -> HICON {
+            for w in wins {
+                let ic = window_icon(*w);
+                if !ic.is_invalid() {
+                    return ic;
+                }
             }
+            HICON::default()
+        };
+        if it.win_icon_first {
+            icon = find_win_icon(&it.wins);
         }
         let is_real = !it.path.starts_with("uwp:") && !it.path.starts_with("pwa:") && !it.path.starts_with("pid:");
-        if icon.is_invalid() && is_real {
+        let is_msix = it.path.to_lowercase().contains("\\windowsapps\\");
+        if icon.is_invalid() && is_real && !is_msix {
             let mut ic = [HICON::default()];
             let p: Vec<u16> = it.path.encode_utf16().chain(std::iter::once(0)).collect();
             let mut name = [0u16; 260];
@@ -374,19 +518,54 @@ fn load_icon(gfx: &Gfx, it: &Item) -> Option<ID2D1Bitmap> {
                 owned = true;
             }
         }
-        if icon.is_invalid() && !it.win_icon_first {
-            if let Some(w) = it.wins.first() {
-                icon = window_icon(*w);
+        if !icon.is_invalid() {
+            let px = icon_pixels(icon, sz);
+            if owned {
+                let _ = DestroyIcon(icon);
+            }
+            if let Some(px) = px {
+                if let Some(b) = gfx.make_bitmap(sz as u32, sz as u32, &px) {
+                    return Some(b);
+                }
             }
         }
-        if icon.is_invalid() {
-            return None;
+        if is_real && is_msix {
+            if let Some((w, h, px)) = msix_logo_px(&it.path, sz as u32) {
+                if let Some(b) = gfx.make_bitmap(w, h, &px) {
+                    return Some(b);
+                }
+            }
         }
-        let px = icon_pixels(icon, sz);
-        if owned {
-            let _ = DestroyIcon(icon);
+        if is_real {
+            if let Some((w, h, px)) = shell_icon_px(&it.path, sz) {
+                if let Some(b) = gfx.make_bitmap(w, h, &px) {
+                    return Some(b);
+                }
+            }
+            let mut ic = [HICON::default()];
+            let p: Vec<u16> = it.path.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut name = [0u16; 260];
+            let n = p.len().min(259);
+            name[..n].copy_from_slice(&p[..n]);
+            if PrivateExtractIconsW(&name, 0, sz, sz, Some(&mut ic), None, 0) > 0 && !ic[0].is_invalid() {
+                let px = icon_pixels(ic[0], sz);
+                let _ = DestroyIcon(ic[0]);
+                if let Some(px) = px {
+                    if let Some(b) = gfx.make_bitmap(sz as u32, sz as u32, &px) {
+                        return Some(b);
+                    }
+                }
+            }
         }
-        px.and_then(|px| gfx.make_bitmap(sz as u32, sz as u32, &px))
+        if !it.win_icon_first {
+            let ic = find_win_icon(&it.wins);
+            if !ic.is_invalid() {
+                if let Some(px) = icon_pixels(ic, sz) {
+                    return gfx.make_bitmap(sz as u32, sz as u32, &px);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -439,16 +618,74 @@ extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
     }
 }
 
+fn pt_in(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+unsafe fn paint_thumb(h: HWND, dc: HDC, t: &Thumb) {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(h, &mut rc);
+    let bg = CreateSolidBrush(COLORREF(0x00221E1C));
+    FillRect(dc, &rc, bg);
+    let _ = DeleteObject(bg);
+    let _ = SetBkMode(dc, TRANSPARENT);
+    let font = CreateFontW(-((12.0 * t.scale) as i32), 0, 0, 0, 550, 0, 0, 0, 0, 0, 0, 0, 0, w!("Segoe UI"));
+    let old = SelectObject(dc, font);
+    for (idx, c) in t.cards.iter().enumerate() {
+        if t.hover_card == Some(idx) {
+            let hb = CreateSolidBrush(COLORREF(0x00332E2B));
+            let hr = RECT { left: c.card.left - 3, top: c.card.top + 3, right: c.card.right + 3, bottom: c.card.bottom - 3 };
+            FillRect(dc, &hr, hb);
+            let _ = DeleteObject(hb);
+        }
+        let mut tr = RECT { left: c.card.left + 2, top: c.close.top, right: c.close.left - 4, bottom: c.close.bottom };
+        let mut txt: Vec<u16> = c.title.encode_utf16().collect();
+        let _ = SetTextColor(dc, COLORREF(0x00F2F2F2));
+        DrawTextW(dc, &mut txt, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        let xh = t.hover_close == Some(idx);
+        let xbg = CreateSolidBrush(COLORREF(if xh { 0x00463AE0 } else { 0x0036312E }));
+        let rgn = CreateRoundRectRgn(c.close.left, c.close.top, c.close.right + 1, c.close.bottom + 1, 8, 8);
+        let _ = FillRgn(dc, rgn, xbg);
+        let _ = DeleteObject(rgn);
+        let _ = DeleteObject(xbg);
+        let pen = CreatePen(PS_SOLID, (1.5 * t.scale).round().max(1.0) as i32, COLORREF(if xh { 0x00FFFFFF } else { 0x00C8C8C8 }));
+        let oldp = SelectObject(dc, pen);
+        let cx = (c.close.left + c.close.right) / 2;
+        let cy = (c.close.top + c.close.bottom) / 2;
+        let d = (4.0 * t.scale).round().max(3.0) as i32;
+        let _ = MoveToEx(dc, cx - d, cy - d, None);
+        let _ = LineTo(dc, cx + d + 1, cy + d + 1);
+        let _ = MoveToEx(dc, cx + d, cy - d, None);
+        let _ = LineTo(dc, cx - d - 1, cy + d + 1);
+        SelectObject(dc, oldp);
+        let _ = DeleteObject(pen);
+    }
+    SelectObject(dc, old);
+    let _ = DeleteObject(font);
+}
+
 extern "system" fn thumb_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(h, &mut ps);
-                let br = CreateSolidBrush(COLORREF(0x00221E1C));
-                FillRect(dc, &ps.rcPaint, br);
-                let _ = DeleteObject(br);
+                let mut drawn = false;
+                D.with(|d| {
+                    if let Ok(d) = d.try_borrow() {
+                        if let Some(t) = d.as_ref().and_then(|dk| dk.thumb.as_ref()) {
+                            paint_thumb(h, dc, t);
+                            drawn = true;
+                        }
+                    }
+                });
+                if !drawn {
+                    let br = CreateSolidBrush(COLORREF(0x00221E1C));
+                    FillRect(dc, &ps.rcPaint, br);
+                    let _ = DeleteObject(br);
+                }
                 let _ = EndPaint(h, &ps);
                 LRESULT(0)
             }
@@ -457,7 +694,25 @@ extern "system" fn thumb_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 D.with(|d| {
                     if let Ok(mut d) = d.try_borrow_mut() {
                         if let Some(dk) = d.as_mut() {
-                            let target = dk.thumb.as_ref().and_then(|t| t.thumbs.iter().find(|(_, _, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|t| t.1));
+                            let hit_close = dk.thumb.as_ref().and_then(|t| t.cards.iter().position(|c| pt_in(&c.close, x, y)).map(|idx| (idx, t.cards[idx].win)));
+                            if let Some((idx, w)) = hit_close {
+                                let _ = PostMessageW(w, WM_CLOSE, WPARAM(0), LPARAM(0));
+                                let empty = if let Some(t) = dk.thumb.as_mut() {
+                                    let c = t.cards.remove(idx);
+                                    let _ = DwmUnregisterThumbnail(c.id);
+                                    t.cards.is_empty()
+                                } else {
+                                    true
+                                };
+                                if empty {
+                                    dk.close_thumb();
+                                } else {
+                                    let _ = InvalidateRect(h, None, false);
+                                }
+                                let _ = SetTimer(HWND(DOCK_HWND.load(Ordering::Relaxed) as _), T_POLL, 180, None);
+                                return;
+                            }
+                            let target = dk.thumb.as_ref().and_then(|t| t.cards.iter().find(|c| pt_in(&c.card, x, y)).map(|c| c.win));
                             dk.close_thumb();
                             if let Some(w) = target {
                                 activate(w);
@@ -468,11 +723,34 @@ extern "system" fn thumb_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
+                let (x, y) = ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32);
                 let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut tme);
+                D.with(|d| {
+                    if let Ok(mut d) = d.try_borrow_mut() {
+                        if let Some(t) = d.as_mut().and_then(|dk| dk.thumb.as_mut()) {
+                            let hc = t.cards.iter().position(|c| pt_in(&c.card, x, y));
+                            let hx = t.cards.iter().position(|c| pt_in(&c.close, x, y));
+                            if t.hover_card != hc || t.hover_close != hx {
+                                t.hover_card = hc;
+                                t.hover_close = hx;
+                                let _ = InvalidateRect(h, None, false);
+                            }
+                        }
+                    }
+                });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
+                D.with(|d| {
+                    if let Ok(mut d) = d.try_borrow_mut() {
+                        if let Some(t) = d.as_mut().and_then(|dk| dk.thumb.as_mut()) {
+                            t.hover_card = None;
+                            t.hover_close = None;
+                            let _ = InvalidateRect(h, None, false);
+                        }
+                    }
+                });
                 let _ = SetTimer(HWND(DOCK_HWND.load(Ordering::Relaxed) as _), T_THUMB, 350, None);
                 LRESULT(0)
             }
@@ -747,7 +1025,7 @@ impl Dock {
         for it in self.items.clone() {
             let need = match self.icons.get(&it.key) {
                 None => true,
-                Some(None) => it.win_icon_first,
+                Some(None) => it.win_icon_first || !it.wins.is_empty(),
                 Some(Some(_)) => false,
             };
             if need {
@@ -1226,7 +1504,8 @@ impl Dock {
             let _ = DwmSetWindowAttribute(pop, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as _, 4);
             let dark = BOOL(1);
             let _ = DwmSetWindowAttribute(pop, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
-            let mut thumbs = Vec::new();
+            let mut cards = Vec::new();
+            let xsz = (22.0 * s).round().max(18.0) as i32;
             for (k, src) in wins.iter().enumerate() {
                 let Ok(id) = DwmRegisterThumbnail(pop, *src) else { continue };
                 let sz = DwmQueryThumbnailSourceSize(id).unwrap_or_default();
@@ -1244,36 +1523,20 @@ impl Dock {
                     ..Default::default()
                 };
                 let _ = DwmUpdateThumbnailProperties(id, &props);
-                thumbs.push((id, *src, RECT { left: bx, top: 0, right: bx + tw, bottom: h }));
+                let close = RECT { left: bx + tw - xsz, top: pad / 2, right: bx + tw, bottom: pad / 2 + xsz };
+                cards.push(ThumbCard { id, win: *src, card: RECT { left: bx, top: 0, right: bx + tw, bottom: h }, close, title: title(*src) });
             }
+            self.thumb = Some(Thumb { hwnd: pop, item: i, scale: s, hover_card: None, hover_close: None, cards });
             let _ = ShowWindow(pop, SW_SHOWNOACTIVATE);
-            let dc = GetDC(pop);
-            let _ = SetBkMode(dc, TRANSPARENT);
-            let _ = SetTextColor(dc, COLORREF(0x00F0F0F0));
-            let font = CreateFontW(-((12.0 * s) as i32), 0, 0, 0, 500, 0, 0, 0, 0, 0, 0, 0, 0, w!("Segoe UI"));
-            let old = SelectObject(dc, font);
-            let br = CreateSolidBrush(COLORREF(0x00221E1C));
-            let all = RECT { left: 0, top: 0, right: w, bottom: h };
-            FillRect(dc, &all, br);
-            let _ = DeleteObject(br);
-            for (k, src) in wins.iter().enumerate() {
-                let mut t: Vec<u16> = title(*src).encode_utf16().collect();
-                let bx = pad + k as i32 * (tw + pad);
-                let mut tr = RECT { left: bx, top: pad / 2, right: bx + tw, bottom: head + pad / 2 };
-                DrawTextW(dc, &mut t, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            }
-            SelectObject(dc, old);
-            let _ = DeleteObject(font);
-            ReleaseDC(pop, dc);
-            self.thumb = Some(Thumb { hwnd: pop, item: i, thumbs });
+            let _ = InvalidateRect(pop, None, false);
         }
     }
 
     fn close_thumb(&mut self) {
         if let Some(t) = self.thumb.take() {
             unsafe {
-                for (id, _, _) in t.thumbs {
-                    let _ = DwmUnregisterThumbnail(id);
+                for c in t.cards {
+                    let _ = DwmUnregisterThumbnail(c.id);
                 }
                 let _ = DestroyWindow(t.hwnd);
             }

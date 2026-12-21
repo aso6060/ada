@@ -233,6 +233,7 @@ pub enum PillMode {
     Flash,
     Water,
     LowBat,
+    Goal,
     Charging,
     Recording,
     Job,
@@ -335,6 +336,7 @@ pub struct App {
     battery_warned: bool,
     bt_warned: Vec<String>,
     pub lowbat: Option<(String, u8, bool, Instant)>,
+    pub goal_alert: Option<crate::water::GoalAlert>,
     alerted: Vec<String>,
     pub art_color: Option<(u64, [f32; 3])>,
     pub flash: Option<(String, char, Instant)>,
@@ -486,6 +488,7 @@ impl App {
             battery_warned: false,
             bt_warned: Vec::new(),
             lowbat: None,
+            goal_alert: None,
             alerted: Vec::new(),
             art_color: None,
             flash: None,
@@ -575,7 +578,7 @@ impl App {
     fn register_hotkeys(&mut self) {
         let tries: [(i32, &[(HOT_KEY_MODIFIERS, u32, &str)]); 7] = [
             (HK_SEARCH, &[(MOD_ALT, VK_SPACE.0 as u32, "Alt+Space"), (MOD_CONTROL | MOD_ALT, VK_SPACE.0 as u32, "Ctrl+Alt+Space")]),
-            (HK_CAPTURE, &[(MOD_CONTROL | MOD_ALT, 0x53, "Ctrl+Alt+S"), (MOD_ALT | MOD_SHIFT, 0x53, "Alt+Shift+S")]),
+            (HK_CAPTURE, &[(MOD_CONTROL | MOD_ALT, 0x53, "Ctrl+Alt+S"), (MOD_ALT | MOD_SHIFT, 0x53, "Alt+Shift+S"), (MOD_WIN | MOD_ALT, 0x53, "Win+Alt+S")]),
             (HK_GAME, &[(MOD_CONTROL | MOD_ALT, 0x47, "Ctrl+Alt+G"), (MOD_ALT | MOD_SHIFT, 0x47, "Alt+Shift+G")]),
             (HK_ASK, &[(MOD_CONTROL | MOD_ALT, 0x41, "Ctrl+Alt+A"), (MOD_ALT | MOD_SHIFT, 0x41, "Alt+Shift+A")]),
             (HK_RECORD, &[(MOD_CONTROL | MOD_ALT, 0x52, "Ctrl+Alt+R"), (MOD_ALT | MOD_SHIFT, 0x52, "Alt+Shift+R")]),
@@ -1003,12 +1006,22 @@ impl App {
         v
     }
 
+    pub fn sport_enabled(&self) -> bool {
+        !self.cfg.tabs_hidden.iter().any(|h| h == Tab::Sport.key())
+    }
+
     pub fn live_mine(&self) -> Option<crate::scores::Match> {
+        if !self.sport_enabled() {
+            return None;
+        }
         let s = self.shared.scores.lock().unwrap();
         s.matches.iter().find(|m| m.state == crate::scores::State::Live && m.is_mine(&self.cfg.teams)).cloned()
     }
 
     fn check_goals(&mut self) {
+        if !self.sport_enabled() {
+            return;
+        }
         let live: Vec<crate::scores::Match> = {
             let s = self.shared.scores.lock().unwrap();
             s.matches.iter().filter(|m| m.state == crate::scores::State::Live && m.is_mine(&self.cfg.teams)).cloned().collect()
@@ -1016,9 +1029,34 @@ impl App {
         for m in live {
             let now = (m.hs.clone(), m.as_.clone());
             if let Some(prev) = self.last_scores.insert(m.id.clone(), now.clone()) {
-                if prev != now && self.cfg.goal_alerts {
-                    let who = if now.0 != prev.0 { &m.home } else { &m.away };
-                    self.notify_user(&format!("GOL! {who}"), &format!("{} {} - {} {}", m.home, m.hs, m.as_, m.away), '\u{E7FC}');
+                let ph = prev.0.parse::<u32>().unwrap_or(0);
+                let pa = prev.1.parse::<u32>().unwrap_or(0);
+                let nh = now.0.parse::<u32>().unwrap_or(0);
+                let na = now.1.parse::<u32>().unwrap_or(0);
+                if (nh > ph || na > pa) && self.cfg.goal_alerts {
+                    let home_scored = nh > ph;
+                    let (scorer, scorer_id) = if home_scored {
+                        (m.home.clone(), m.home_id.clone())
+                    } else {
+                        (m.away.clone(), m.away_id.clone())
+                    };
+                    self.trigger_goal_alert(
+                        crate::water::GoalAlert {
+                            scorer,
+                            scorer_id,
+                            home: m.home.clone(),
+                            home_short: m.home_short.clone(),
+                            home_id: m.home_id.clone(),
+                            away: m.away.clone(),
+                            away_short: m.away_short.clone(),
+                            away_id: m.away_id.clone(),
+                            hs: m.hs.clone(),
+                            as_: m.as_.clone(),
+                            home_scored,
+                            at: Instant::now(),
+                        },
+                        false,
+                    );
                 }
             }
         }
@@ -1050,16 +1088,25 @@ impl App {
             return (120.0, 7.0);
         }
         let peek_on = self.peek.as_ref().map(|p| p.1.elapsed().as_millis() < 4500).unwrap_or(false);
-        let water_on = self.water_alert.map(|t| t.elapsed().as_millis() < crate::water::WATER_ALERT_MS).unwrap_or(false);
+        let water_on = self.water_alert.map(|t| t.elapsed().as_millis() < crate::water::WATER_ALERT_MS || (self.hovered && self.pill_mode == PillMode::Water)).unwrap_or(false);
         let lowbat_on = self.lowbat.as_ref().map(|b| b.3.elapsed().as_millis() < crate::water::LOWBAT_MS).unwrap_or(false);
+        let goal_on = self.goal_alert.as_ref().map(|g| g.at.elapsed().as_millis() < crate::water::GOAL_ALERT_MS).unwrap_or(false);
         let flash_on = self.flash.as_ref().map(|f| f.2.elapsed().as_millis() < 1600).unwrap_or(false);
         let vol_t = self.vol.map(|v| v.2).filter(|t| t.elapsed().as_millis() < 1500);
         let br_t = self.bright_osd.map(|b| b.1).filter(|t| t.elapsed().as_millis() < 1500);
         let charging = self.charging.map(|t| t.elapsed().as_millis() < 3400).unwrap_or(false);
         let acts = self.activities();
-        let pick = self.pill_pick.filter(|p| acts.contains(p)).or_else(|| acts.first().copied());
+        let mut pick = self.pill_pick.filter(|p| acts.contains(p)).or_else(|| acts.first().copied());
+        if pick == Some(PillMode::Match) && self.pill_pick != Some(PillMode::Match) {
+            let show_score = chrono::Local::now().timestamp().rem_euclid(15) < 10;
+            if !show_score {
+                pick = acts.iter().copied().find(|a| *a != PillMode::Match);
+            }
+        }
         self.pill_mode = if water_on {
             PillMode::Water
+        } else if goal_on {
+            PillMode::Goal
         } else if lowbat_on {
             PillMode::LowBat
         } else if peek_on {
@@ -1077,13 +1124,18 @@ impl App {
         };
         self.ghost = false;
         self.idle_empty = false;
+        let urgent = matches!(self.pill_mode, PillMode::Water | PillMode::LowBat | PillMode::Goal | PillMode::Peek | PillMode::Flash | PillMode::Volume | PillMode::Charging);
+        if self.cfg.shrink_maximized && self.over_max && !urgent && !self.hovered && !self.expanded && self.drop_hover.is_none() {
+            self.pill_mode = PillMode::Tucked;
+            return (120.0, 7.0);
+        }
         if self.pill_mode == PillMode::Idle && !self.hovered && !self.expanded && self.drop_hover.is_none() {
             if self.cfg.idle_mode == 3 {
                 self.ghost = true;
                 self.pill_mode = PillMode::Tucked;
                 return (120.0, 7.0);
             }
-            if self.cfg.idle_mode == 1 || (self.cfg.shrink_maximized && self.over_max) {
+            if self.cfg.idle_mode == 1 {
                 self.pill_mode = PillMode::Tucked;
                 return (120.0, 7.0);
             }
@@ -1094,8 +1146,9 @@ impl App {
         }
         let (w, h) = match self.pill_mode {
             PillMode::Peek => (380.0, 36.0),
-            PillMode::Water => (340.0, 56.0),
+            PillMode::Water => (352.0, 56.0),
             PillMode::LowBat => (320.0, 46.0),
+            PillMode::Goal => (404.0, 62.0),
             PillMode::Flash => (240.0, 34.0),
             PillMode::Volume => (250.0, 34.0),
             PillMode::Charging => (250.0, 34.0),
@@ -1283,7 +1336,7 @@ impl App {
                 }
                 PillMode::Water => {
                     let ps = self.cfg.pill_scale.clamp(70, 160) as f32 / 100.0;
-                    if p.0 >= self.island.right - 74.0 * ps {
+                    if p.0 >= self.island.right - 88.0 * ps {
                         self.drink_glass();
                         self.flash(&format!("Harika! ({}/{})", self.health.glasses, self.health.goal), '\u{E73E}');
                         return;
@@ -1296,6 +1349,12 @@ impl App {
                 PillMode::LowBat => {
                     self.lowbat = None;
                     self.set_tab(Tab::Device);
+                    self.set_expanded(true);
+                    return;
+                }
+                PillMode::Goal => {
+                    self.goal_alert = None;
+                    self.set_tab(Tab::Sport);
                     self.set_expanded(true);
                     return;
                 }
@@ -1341,8 +1400,11 @@ impl App {
 
     fn hide_for_capture(&mut self, mode: u8, delay_ms: u32) {
         self.capture_mode = Some(mode);
+        self.hovered = false;
         self.set_expanded(false);
         unsafe {
+            let _ = KillTimer(self.hwnd, T_HOVER);
+            let _ = KillTimer(self.hwnd, T_COLLAPSE);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             SetTimer(self.hwnd, T_CAPTURE, delay_ms, None);
         }
@@ -1402,16 +1464,17 @@ impl App {
             let _ = GetCursorPos(&mut pt);
         }
         let mon = crate::capture::monitor_of(pt);
+        let virt = crate::capture::virtual_rect().unwrap_or(mon);
         match mode {
             3 => {
-                if let Some(shot) = crate::capture::grab(mon) {
-                    crate::capture::start_pick(self.hwnd, mon, shot);
+                if let Some(shot) = crate::capture::grab(virt) {
+                    crate::capture::start_pick(self.hwnd, virt, shot);
                     return;
                 }
             }
             0 => {
-                if let Some(shot) = crate::capture::grab(mon) {
-                    crate::capture::start_area(self.hwnd, mon, shot);
+                if let Some(shot) = crate::capture::grab(virt) {
+                    crate::capture::start_area(self.hwnd, virt, shot);
                     return;
                 }
             }
@@ -1421,8 +1484,20 @@ impl App {
                 }
             }
             _ => {
-                let fg = self.prev_foreground;
-                let r = crate::capture::window_rect(fg).unwrap_or(mon);
+                let fg = unsafe {
+                    let cand = self.prev_foreground;
+                    if !cand.0.is_null() && cand != self.hwnd && IsWindowVisible(cand).as_bool() && !IsIconic(cand).as_bool() {
+                        cand
+                    } else {
+                        let cur = GetForegroundWindow();
+                        if !cur.0.is_null() && cur != self.hwnd && IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() {
+                            cur
+                        } else {
+                            HWND::default()
+                        }
+                    }
+                };
+                let r = (!fg.0.is_null()).then(|| crate::capture::window_rect(fg)).flatten().unwrap_or(mon);
                 if let Some(s) = crate::capture::grab(r) {
                     self.saved_shot(crate::capture::save(&s));
                 }
@@ -1452,7 +1527,7 @@ impl App {
         if fs != self.hidden_fs {
             self.hidden_fs = fs;
             self.apply_visibility();
-        } else if (!fs || self.fs_alert_active()) && !self.user_hidden && self.last_topmost.elapsed().as_secs() >= 2 && self.ui.focus.is_none() {
+        } else if (!fs || self.fs_alert_active()) && !self.user_hidden && !self.is_hidden() && self.last_topmost.elapsed().as_secs() >= 2 && self.ui.focus.is_none() {
             self.last_topmost = Instant::now();
             unsafe {
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
@@ -1466,16 +1541,19 @@ impl App {
         }
         let water = self.water_alert.map(|t| t.elapsed().as_millis() < crate::water::WATER_ALERT_MS).unwrap_or(false);
         let lowbat = self.lowbat.as_ref().map(|b| b.3.elapsed().as_millis() < crate::water::LOWBAT_MS).unwrap_or(false);
-        water || lowbat
+        let goal = self.goal_alert.as_ref().map(|g| g.at.elapsed().as_millis() < crate::water::GOAL_ALERT_MS).unwrap_or(false);
+        water || lowbat || goal
     }
 
     pub fn is_hidden(&self) -> bool {
+        if self.capture_mode.is_some() || crate::capture::active() {
+            return true;
+        }
         let alert_override = self.fs_alert_active() && !self.expanded;
         (self.hidden_fs && !alert_override)
             || (self.hidden_app && !alert_override)
             || (self.game && !alert_override)
             || self.user_hidden
-            || self.capture_mode.is_some()
     }
 
     pub fn apply_visibility(&mut self) {
@@ -1588,7 +1666,7 @@ impl App {
         }
 
         self.tick_new();
-        let can_show = !self.hidden_fs && !self.hidden_app && !self.user_hidden && !self.game && self.capture_mode.is_none();
+        let can_show = !self.hidden_fs && !self.hidden_app && !self.user_hidden && !self.game && self.capture_mode.is_none() && !crate::capture::active();
         if can_show {
             unsafe {
                 if !IsWindowVisible(self.hwnd).as_bool() {
@@ -1650,7 +1728,10 @@ impl App {
         self.last_interaction = Instant::now();
         unsafe {
             let _ = KillTimer(self.hwnd, T_COLLAPSE);
-            self.prev_foreground = GetForegroundWindow();
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() && fg != self.hwnd && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() {
+                self.prev_foreground = fg;
+            }
         }
         if self.stowed {
             self.stowed = false;
@@ -1658,7 +1739,8 @@ impl App {
         } else if self.tucked {
             self.tucked = false;
         }
-        if !self.expanded && self.cfg.hover_mode == 0 {
+        let interactive_alert = matches!(self.pill_mode, PillMode::Water | PillMode::LowBat | PillMode::Goal);
+        if !self.expanded && self.cfg.hover_mode == 0 && !interactive_alert {
             unsafe {
                 SetTimer(self.hwnd, T_HOVER, self.cfg.hover_delay.max(10), None);
             }
@@ -1695,7 +1777,10 @@ impl App {
             WM_ACTIVATE => {
                 if (wp.0 & 0xffff) == 0 {
                     let fg = unsafe { GetForegroundWindow() };
-                    if fg != crate::web::host() {
+                    let mut pid = 0u32;
+                    unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)); }
+                    let snip = crate::audio::process_name(pid).map(|p| matches!(p.to_lowercase().as_str(), "screenclippinghost" | "snippingtool")).unwrap_or(false);
+                    if fg != crate::web::host() && !snip {
                         if self.ui.focus.is_some() {
                             self.set_focus(None);
                         }
@@ -1758,6 +1843,7 @@ impl App {
                 self.ui.mouse = None;
                 self.hovered = false;
                 self.last_interaction = Instant::now();
+                self.update_over_max();
                 unsafe {
                     let _ = KillTimer(self.hwnd, T_HOVER);
                 }
@@ -1790,7 +1876,7 @@ impl App {
                             }
                         }
                         Some(_) => {}
-                        None if !self.cfg.pos_locked => {
+                        None if !self.cfg.pos_locked && (self.expanded || !matches!(self.pill_mode, PillMode::Water | PillMode::LowBat | PillMode::Goal)) => {
                             let mut pt = POINT::default();
                             unsafe {
                                 let _ = GetCursorPos(&mut pt);
@@ -2011,7 +2097,8 @@ impl App {
                 },
                 T_HOVER => unsafe {
                     let _ = KillTimer(self.hwnd, T_HOVER);
-                    if self.cursor_in_island() && self.drag.is_none() && !(GetKeyState(VK_LBUTTON.0 as i32) < 0) {
+                    let interactive_alert = matches!(self.pill_mode, PillMode::Water | PillMode::LowBat | PillMode::Goal);
+                    if self.cursor_in_island() && self.drag.is_none() && !interactive_alert && !(GetKeyState(VK_LBUTTON.0 as i32) < 0) {
                         self.set_expanded(true);
                     }
                 },
@@ -2020,11 +2107,14 @@ impl App {
                     if self.peek.as_ref().map(|p| p.1.elapsed().as_millis() >= 4500).unwrap_or(false) {
                         self.peek = None;
                     }
-                    if self.water_alert.map(|t| t.elapsed().as_millis() >= crate::water::WATER_ALERT_MS).unwrap_or(false) {
+                    if self.water_alert.map(|t| t.elapsed().as_millis() >= crate::water::WATER_ALERT_MS).unwrap_or(false) && !(self.hovered && self.pill_mode == PillMode::Water) {
                         self.water_alert = None;
                     }
                     if self.lowbat.as_ref().map(|b| b.3.elapsed().as_millis() >= crate::water::LOWBAT_MS).unwrap_or(false) {
                         self.lowbat = None;
+                    }
+                    if self.goal_alert.as_ref().map(|g| g.at.elapsed().as_millis() >= crate::water::GOAL_ALERT_MS).unwrap_or(false) {
+                        self.goal_alert = None;
                     }
                     self.apply_visibility();
                     self.last_interaction = Instant::now();

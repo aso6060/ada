@@ -150,12 +150,16 @@ impl App {
         if self.flash.as_ref().map(|f| f.2.elapsed().as_millis() > 1700).unwrap_or(false) {
             self.flash = None;
         }
-        if self.water_alert.map(|t| t.elapsed().as_millis() > crate::water::WATER_ALERT_MS + 100).unwrap_or(false) {
+        if self.water_alert.map(|t| t.elapsed().as_millis() > crate::water::WATER_ALERT_MS + 100).unwrap_or(false) && !(self.hovered && self.pill_mode == PillMode::Water) {
             self.water_alert = None;
             self.apply_visibility();
         }
         if self.lowbat.as_ref().map(|b| b.3.elapsed().as_millis() > crate::water::LOWBAT_MS + 100).unwrap_or(false) {
             self.lowbat = None;
+            self.apply_visibility();
+        }
+        if self.goal_alert.as_ref().map(|g| g.at.elapsed().as_millis() > crate::water::GOAL_ALERT_MS + 100).unwrap_or(false) {
+            self.goal_alert = None;
             self.apply_visibility();
         }
     }
@@ -436,6 +440,7 @@ impl App {
         match self.pill_mode {
             PillMode::Water => self.draw_water_pill(r),
             PillMode::LowBat => self.draw_lowbat_pill(r),
+            PillMode::Goal => self.draw_goal_pill(r),
             PillMode::Flash => {
                 let (text, icon) = self.flash.as_ref().map(|f| (f.0.clone(), f.1)).unwrap_or_default();
                 let caps_on = text.starts_with("Caps Lock açık");

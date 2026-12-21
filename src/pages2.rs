@@ -1,5 +1,5 @@
 use crate::i18n::tr;
-use crate::app::{App, Tab};
+use crate::app::{App, PillMode, Tab};
 use crate::clip::ClipKind;
 use crate::gfx::{inset, rect, rgba, Align, Rect};
 use crate::pages::*;
@@ -233,19 +233,46 @@ impl App {
             self.end_scroll(SC_TR_OUT, sr, h);
         }
         let by = b.bottom - 36.0;
-        let go = self.button(rect(b.left, by, 120.0, 34.0), "Çevir", Btn::Accent);
-        if (go || submit || (lang_changed && !st.tr_out.is_empty())) && !st.tr_busy {
+        let go = self.button(rect(b.left, by, 108.0, 34.0), "Çevir", Btn::Accent);
+        let clear_r = rect(b.left + 114.0, by, 34.0, 34.0);
+        if self.icon_button(clear_r, '\u{E74D}', Btn::Ghost) {
+            self.edit_mut(ID_TR_IN, true).clear();
+            let mut a = self.shared.ai.lock().unwrap();
+            a.tr_out.clear();
+            a.tr_note.clear();
+            a.tr_src.clear();
+        }
+        self.tip(clear_r, "Temizle");
+        if (go || submit || lang_changed) && !st.tr_busy {
             let t = self.edit_text(ID_TR_IN).trim().to_string();
             if !t.is_empty() {
                 self.reset_scroll(SC_TR_OUT);
                 crate::ai::translate(self.shared.clone(), t, self.cfg.translate_to.clone());
             }
         }
-        if !st.tr_out.is_empty() && self.button_icon(rect(b.left + half + 12.0, by, 110.0, 34.0), Some('\u{E8C8}'), "Kopyala", Btn::Normal) {
-            crate::clip::set_text(&st.tr_out);
-            self.notify_user("Çeviri kopyalandı", "", '\u{E8C8}');
+        if !st.tr_out.is_empty() {
+            if self.button_icon(rect(b.left + half + 12.0, by, 106.0, 34.0), Some('\u{E8C8}'), "Kopyala", Btn::Normal) {
+                crate::clip::set_text(&st.tr_out);
+                self.notify_user("Çeviri kopyalandı", "", '\u{E8C8}');
+            }
+            let sw_r = rect(b.left + half + 124.0, by, 118.0, 34.0);
+            if !st.tr_busy && self.button_icon(sw_r, Some('\u{E8AB}'), "Tersine çevir", Btn::Normal) {
+                let next_in = st.tr_out.clone();
+                let next_to = if !st.tr_src.is_empty() && crate::ai::LANGS.iter().any(|l| l.0 == st.tr_src) {
+                    st.tr_src.clone()
+                } else if self.cfg.translate_to == "tr" {
+                    "en".to_string()
+                } else {
+                    "tr".to_string()
+                };
+                self.cfg.translate_to = next_to.clone();
+                self.save_cfg();
+                self.edit_mut(ID_TR_IN, true).set(&next_in);
+                self.reset_scroll(SC_TR_OUT);
+                crate::ai::translate(self.shared.clone(), next_in, next_to);
+            }
         }
-        self.gfx.text(&st.tr_note, rect(b.left + 130.0, by, half - 130.0, 34.0), 10.5, 400, th.muted(0.9), Align::Left);
+        self.gfx.text(&st.tr_note, rect(b.left + 154.0, by, (half - 154.0).max(40.0), 34.0), 10.5, 500, th.muted(0.95), Align::Left);
     }
 
     pub fn page_clip(&mut self, c: Rect) {
@@ -918,15 +945,20 @@ impl App {
             self.save_cfg();
         }
         y += 48.0;
+        let prev_shrink = self.cfg.shrink_maximized;
         y += self.toggles(
             r,
             y,
             &[
                 ("Fare çıkınca kapan", "İmleç adadan ayrıldığında panel otomatik olarak küçülür.", |c| &mut c.auto_collapse),
                 ("Kullanmayınca ince çizgiye dön", "İşlem yapılmadığında küçük ada üstte ince çizgiye dönüşür.", |c| &mut c.auto_hide),
-                ("Büyütülmüş pencerede ince çizgiye küçül", "Tam ekran olmayan büyütülmüş pencerelerde (tarayıcı vb.) sekmeleri kapatmamak için ince çizgiye küçülür.", |c| &mut c.shrink_maximized),
+                ("Tarayıcı ve büyütülmüş pencerede mini çentik", "Brave, Chrome, Opera, Edge, Firefox gibi tarayıcılarda ve büyütülmüş pencerelerde üst ada ince mini çizgiye küçülür.", |c| &mut c.shrink_maximized),
             ],
         );
+        if prev_shrink != self.cfg.shrink_maximized && !self.cfg.shrink_maximized {
+            self.over_max = false;
+            self.tucked = false;
+        }
         if self.cfg.auto_hide {
             let d = self.stepper(rect(r.left, y, w, 40.0), "İnce çizgiye dönme süresi", &format!("{} sn", self.cfg.auto_hide_delay));
             if d != 0 {
@@ -1033,6 +1065,12 @@ impl App {
                 self.cfg.tabs_hidden.remove(p);
             } else {
                 self.cfg.tabs_hidden.push(k);
+                if t == Tab::Sport {
+                    self.goal_alert = None;
+                    if self.pill_pick == Some(PillMode::Match) {
+                        self.pill_pick = None;
+                    }
+                }
                 if self.tab == t {
                     self.set_tab(Tab::Settings);
                 }

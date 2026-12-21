@@ -185,7 +185,12 @@ pub fn fullscreen_app(own: HWND, mon: RECT) -> bool {
         let mut cls = [0u16; 64];
         let n = GetClassNameW(fg, &mut cls) as usize;
         let name = String::from_utf16_lossy(&cls[..n]);
-        if matches!(name.as_str(), "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        if matches!(name.as_str(), "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "ScreenClippingHost") {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if crate::audio::process_name(pid).map(|p| matches!(p.to_lowercase().as_str(), "screenclippinghost" | "snippingtool")).unwrap_or(false) {
             return false;
         }
         let style = GetWindowLongW(fg, GWL_STYLE) as u32;

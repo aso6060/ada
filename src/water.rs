@@ -13,6 +13,23 @@ const GLASS_RIM: [f32; 3] = [0.86, 0.95, 1.0];
 
 pub const WATER_ALERT_MS: u128 = 6500;
 pub const LOWBAT_MS: u128 = 5500;
+pub const GOAL_ALERT_MS: u128 = 7000;
+
+#[derive(Clone)]
+pub struct GoalAlert {
+    pub scorer: String,
+    pub scorer_id: String,
+    pub home: String,
+    pub home_short: String,
+    pub home_id: String,
+    pub away: String,
+    pub away_short: String,
+    pub away_id: String,
+    pub hs: String,
+    pub as_: String,
+    pub home_scored: bool,
+    pub at: Instant,
+}
 
 fn rot_pt(x: f32, y: f32, ox: f32, oy: f32, ang: f32) -> (f32, f32) {
     let (s, c) = ang.sin_cos();
@@ -230,7 +247,7 @@ impl App {
         self.gfx.polyline(&handle, rgba(GLASS_RIM, 0.85), 1.6);
 
         let tx = ax + aw + 10.0;
-        let btn_w = 56.0;
+        let btn_w = 68.0;
         let tw = (rt - 12.0 - btn_w - 8.0 - tx).max(60.0);
         let sub = if self.health.glasses >= self.health.goal {
             "Günlük hedefe ulaştın!".to_string()
@@ -240,9 +257,14 @@ impl App {
         self.gfx.text("Su içme zamanı!", rect(tx, t + 9.0, tw, 19.0), 13.0, 700, rgba(WATER_TOP, 1.0), Align::Left);
         self.gfx.text(&sub, rect(tx, t + 28.0, tw, 17.0), 11.5, 500, th.text(0.85), Align::Left);
 
-        let br = rect(rt - btn_w - 10.0, t + (h - 28.0) / 2.0, btn_w, 28.0);
-        self.gfx.fill_rr_grad(br, 14.0, rgba(WATER_TOP, 0.95), rgba(WATER_BOT, 0.95));
-        self.gfx.text("İçtim", br, 11.5, 700, rgba([0.04, 0.10, 0.16], 1.0), Align::Center);
+        let br = rect(rt - btn_w - 10.0, t + (h - 32.0) / 2.0, btn_w, 32.0);
+        let ps = self.cfg.pill_scale.clamp(70, 160) as f32 / 100.0;
+        let btn_hov = self.ui.mouse.map(|m| m.0 >= self.island.right - 88.0 * ps && self.hovered).unwrap_or(false);
+        self.gfx.fill_rr_grad(br, 16.0, rgba(if btn_hov { WATER_FOAM } else { WATER_TOP }, 1.0), rgba(if btn_hov { WATER_TOP } else { WATER_BOT }, 1.0));
+        if btn_hov {
+            self.gfx.stroke_rr(crate::gfx::inset(br, 0.5), 16.0, rgba([1.0; 3], 0.85), 1.4);
+        }
+        self.gfx.text("İçtim", br, 12.0, 750, rgba([0.04, 0.10, 0.16], 1.0), Align::Center);
     }
 
     fn draw_big_glass(&mut self, r: Rect, fill: f32) {
@@ -346,31 +368,24 @@ impl App {
         self.gfx.fill_rr(pill_r, 13.0, rgba(WATER_TOP, 0.12));
         self.gfx.text(&next_s, pill_r, 11.5, 600, rgba(WATER_TOP, 0.95), Align::Center);
 
-        let add_r = rect(left.left + pad, left.bottom - 122.0, left_w - pad * 2.0, 38.0);
+        let add_r = rect(left.left + pad, left.bottom - 94.0, left_w - pad * 2.0, 40.0);
         let hov = self.mouse_in(add_r);
-        self.gfx.fill_rr_grad(add_r, 12.0, rgba(WATER_TOP, if hov { 1.0 } else { 0.90 }), rgba(WATER_BOT, if hov { 1.0 } else { 0.90 }));
+        self.gfx.fill_rr_grad(add_r, 13.0, rgba(WATER_TOP, if hov { 1.0 } else { 0.90 }), rgba(WATER_BOT, if hov { 1.0 } else { 0.90 }));
         self.gfx.text("+1 Bardak içtim", add_r, 13.0, 750, rgba([0.04, 0.10, 0.16], 1.0), Align::Center);
         self.hot(add_r, 0, HotKind::Button);
         if self.take_click(add_r) {
             self.drink_glass();
         }
 
-        let row2_y = left.bottom - 76.0;
+        let row2_y = left.bottom - 46.0;
         let half = (left_w - pad * 2.0 - 8.0) / 2.0;
-        if self.button(rect(left.left + pad, row2_y, half, 30.0), "-1 Bardak", Btn::Normal) {
+        if self.button(rect(left.left + pad, row2_y, half, 32.0), "-1 Bardak", Btn::Normal) {
             self.health.glasses = self.health.glasses.saturating_sub(1);
             self.health.save();
         }
-        if self.button(rect(left.left + pad + half + 8.0, row2_y, half, 30.0), "Sıfırla", Btn::Normal) {
+        if self.button(rect(left.left + pad + half + 8.0, row2_y, half, 32.0), "Sıfırla", Btn::Normal) {
             self.health.glasses = 0;
             self.health.save();
-        }
-
-        let test_r = rect(left.left + pad, left.bottom - 38.0, left_w - pad * 2.0, 28.0);
-        if self.button_icon(test_r, Some('\u{E768}'), "Bildirimi dene", Btn::Chip(false)) {
-            self.pinned = false;
-            self.set_expanded(false);
-            self.trigger_water_alert(true);
         }
 
         self.soft_card(right);
@@ -492,6 +507,116 @@ impl App {
         self.gfx.text(&format!("%{pct}"), rect(rt - 54.0, t, 42.0, h), 14.0, 800, rgba(red, 0.75 + 0.25 * pulse), Align::Right);
     }
 
+    pub fn trigger_goal_alert(&mut self, alert: GoalAlert, preview: bool) {
+        if !preview {
+            let body = format!("{} {} - {} {}", alert.home, alert.hs, alert.as_, alert.away);
+            self.notices.push(&format!("GOL! {}", alert.scorer), &body, '\u{E7FC}');
+            if !self.cfg.fs_alerts && self.game && self.cfg.game_quiet {
+                self.missed += 1;
+                return;
+            }
+            if self.dnd_active() {
+                self.dnd_missed += 1;
+                return;
+            }
+        }
+        self.goal_alert = Some(alert);
+        self.stowed = false;
+        self.tucked = false;
+        self.apply_visibility();
+        if self.cfg.sounds {
+            platform::sound(1);
+        }
+        unsafe {
+            SetTimer(self.hwnd, T_TRANSIENT, (GOAL_ALERT_MS + 150) as u32, None);
+        }
+        self.dirty = true;
+    }
+
+    pub fn draw_goal_pill(&mut self, r: Rect) {
+        let th = self.th;
+        let Some(g) = self.goal_alert.clone() else { return };
+        let el = g.at.elapsed().as_secs_f32();
+        self.set_continuous();
+        let (l, t, rt) = (r.left, r.top, r.right);
+        let h = r.bottom - r.top;
+        let w = rt - l;
+        let cy = t + h / 2.0;
+
+        let (c1, c2) = crate::pages::team_colors(&g.scorer)
+            .map(|(a, b)| (crate::widgets::hex3(a), crate::widgets::hex3(b)))
+            .unwrap_or(([1.0, 0.78, 0.18], th.accent));
+        let gold: [f32; 3] = [1.0, 0.84, 0.24];
+        let intro = smoothstep(0.0, 0.45, el);
+        let pulse = 0.5 + 0.5 * (el * 7.0).sin().abs();
+
+        self.gfx.fill_rr_grad(r, h / 2.0, rgba(c1, 0.26 * intro), rgba(c2, 0.08 * intro));
+        let sweep = ((el * 0.65) % 1.4) - 0.2;
+        let sx = l + sweep * w;
+        self.gfx.fill_rr_grad(rect(sx - 34.0, t, 68.0, h), 18.0, rgba([1.0; 3], 0.12), rgba([1.0; 3], 0.0));
+
+        let confetti: [[f32; 3]; 4] = [gold, c1, c2, [1.0, 1.0, 1.0]];
+        for i in 0..14 {
+            let fi = i as f32;
+            let phase = ((el * (0.85 + (i % 4) as f32 * 0.18)) + fi * 0.19) % 1.0;
+            let px = l + 24.0 + ((fi * 73.1 + phase * 26.0) % (w - 48.0).max(20.0));
+            let py = t + 6.0 + phase * (h - 12.0) + (el * 6.0 + fi).sin() * 3.0;
+            let a = (1.0 - (phase - 0.5).abs() * 2.0).clamp(0.0, 1.0) * 0.85;
+            let col = confetti[i % confetti.len()];
+            self.gfx.circle(px, py, 1.8 + (i % 3) as f32 * 0.5, rgba(col, a));
+        }
+
+        let lx = l + 32.0;
+        let ring_r = 21.0 + 3.5 * (el * 5.0).sin().abs();
+        self.gfx.circle(lx, cy, ring_r, rgba(c1, 0.22 * pulse));
+        self.gfx.ring(lx, cy, 20.0, rgba(gold, 0.55 + 0.40 * pulse), 1.8);
+        let crest_sz = 32.0 + 2.5 * (1.0 - intro).max(0.0);
+        self.team_logo(rect(lx - crest_sz / 2.0, cy - crest_sz / 2.0, crest_sz, crest_sz), &g.scorer_id, &g.scorer);
+
+        let tx = l + 64.0;
+        let right_w = 56.0;
+        let cw = (rt - right_w - tx).max(120.0);
+
+        let badge = rect(tx, t + 8.0, 56.0, 18.0);
+        self.gfx.fill_rr_grad(badge, 9.0, rgba(gold, 0.96), rgba([1.0, 0.62, 0.10], 0.96));
+        self.gfx.text("GOOOL!", badge, 10.5, 850, rgba([0.08, 0.06, 0.02], 1.0), Align::Center);
+
+        let scorer_txt = format!("{} ATTI!", g.scorer.to_uppercase());
+        self.gfx.text(&scorer_txt, rect(badge.right + 8.0, t + 7.0, (cw - 64.0).max(60.0), 20.0), 13.0, 800, rgba([1.0; 3], 1.0), Align::Left);
+
+        let sy = t + 32.0;
+        let sh = 22.0;
+        let hs_lbl = if g.home_short.is_empty() { &g.home } else { &g.home_short };
+        let as_lbl = if g.away_short.is_empty() { &g.away } else { &g.away_short };
+        self.team_logo(rect(tx, sy + 3.0, 16.0, 16.0), &g.home_id, &g.home);
+        let h_col = if g.home_scored { rgba(gold, 1.0) } else { th.text(0.82) };
+        let a_col = if !g.home_scored { rgba(gold, 1.0) } else { th.text(0.82) };
+        self.gfx.text(hs_lbl, rect(tx + 20.0, sy, 52.0, sh), 12.0, if g.home_scored { 800 } else { 600 }, h_col, Align::Left);
+
+        let sc_x = tx + 74.0;
+        let hs_box = rect(sc_x, sy + 1.0, 26.0, 20.0);
+        let as_box = rect(sc_x + 42.0, sy + 1.0, 26.0, 20.0);
+        if g.home_scored {
+            self.gfx.fill_rr(hs_box, 7.0, rgba(gold, 0.25 + 0.18 * pulse));
+            self.gfx.stroke_rr(hs_box, 7.0, rgba(gold, 0.85), 1.2);
+        } else {
+            self.gfx.fill_rr(as_box, 7.0, rgba(gold, 0.25 + 0.18 * pulse));
+            self.gfx.stroke_rr(as_box, 7.0, rgba(gold, 0.85), 1.2);
+        }
+        self.gfx.text(&g.hs, hs_box, 13.5, 850, if g.home_scored { rgba(gold, 1.0) } else { th.text(0.92) }, Align::Center);
+        self.gfx.text("-", rect(sc_x + 26.0, sy, 16.0, sh), 12.5, 700, th.muted(0.9), Align::Center);
+        self.gfx.text(&g.as_, as_box, 13.5, 850, if !g.home_scored { rgba(gold, 1.0) } else { th.text(0.92) }, Align::Center);
+
+        self.team_logo(rect(as_box.right + 8.0, sy + 3.0, 16.0, 16.0), &g.away_id, &g.away);
+        self.gfx.text(as_lbl, rect(as_box.right + 28.0, sy, 68.0, sh), 12.0, if !g.home_scored { 800 } else { 600 }, a_col, Align::Left);
+
+        let bounce = ((el * 7.5).sin().abs()) * 6.0;
+        let bx = rt - 28.0;
+        let by = cy + 3.0 - bounce;
+        self.gfx.circle(bx, cy + 12.0, 8.0 - bounce * 0.4, rgba([0.0; 3], 0.28));
+        self.ball(bx, by, 10.5, rgba([1.0; 3], 0.96));
+    }
+
     pub fn page_demo(&mut self, c: Rect) {
         let th = self.th;
         self.gfx.text("Deneme Merkezi", rect(c.left + 2.0, c.top, 240.0, 24.0), 16.0, 750, th.text(1.0), Align::Left);
@@ -560,10 +685,23 @@ impl App {
                 }
                 5 => self.flash("Caps Lock açık", '\u{E765}'),
                 6 => {
-                    self.peek = Some(("GOL! Galatasaray 2 - 1 Fenerbahçe".into(), Instant::now(), '\u{E7FC}'));
-                    unsafe {
-                        SetTimer(self.hwnd, T_TRANSIENT, 4600, None);
-                    }
+                    self.trigger_goal_alert(
+                        GoalAlert {
+                            scorer: "Galatasaray".into(),
+                            scorer_id: "432".into(),
+                            home: "Galatasaray".into(),
+                            home_short: "GS".into(),
+                            home_id: "432".into(),
+                            away: "Fenerbahçe".into(),
+                            away_short: "FB".into(),
+                            away_id: "436".into(),
+                            hs: "2".into(),
+                            as_: "1".into(),
+                            home_scored: true,
+                            at: Instant::now(),
+                        },
+                        true,
+                    );
                 }
                 7 => {
                     self.peek = Some(("Hava uyarısı: 18:00 civarı sağanak bekleniyor".into(), Instant::now(), '\u{E753}'));

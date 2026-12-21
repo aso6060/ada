@@ -1,7 +1,10 @@
 use crate::{notify, Shared};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+static TR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const KEY_PAGE: &str = "https://aistudio.google.com/apikey";
 const BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -29,7 +32,7 @@ pub fn ensure_logos() {
         let mut got = false;
         for (_, _, _, domain, _) in ASSISTANTS {
             let p = logo_path(domain);
-            if p.exists() {
+            if p.metadata().map(|m| m.len() >= 64).unwrap_or(false) {
                 continue;
             }
             let url = format!("https://www.google.com/s2/favicons?domain={domain}&sz=128");
@@ -67,6 +70,7 @@ pub struct AiState {
     pub tr_out: String,
     pub tr_busy: bool,
     pub tr_note: String,
+    pub tr_src: String,
     pub test: String,
 }
 
@@ -82,7 +86,7 @@ pub fn urlencode(s: &str) -> String {
     o
 }
 
-fn gemini(key: &str, contents: Value, system: &str) -> Result<String, String> {
+fn gemini_timeout(key: &str, contents: Value, system: &str, secs: u64) -> Result<String, String> {
     let body = json!({
         "contents": contents,
         "systemInstruction": {"parts": [{"text": system}]},
@@ -91,7 +95,7 @@ fn gemini(key: &str, contents: Value, system: &str) -> Result<String, String> {
     for m in MODELS {
         let r = ureq::post(&format!("{BASE}/{m}:generateContent"))
             .set("x-goog-api-key", key)
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(secs))
             .send_json(body.clone());
         match r {
             Ok(resp) => {
@@ -123,6 +127,10 @@ fn gemini(key: &str, contents: Value, system: &str) -> Result<String, String> {
         }
     }
     Err(last_err)
+}
+
+fn gemini(key: &str, contents: Value, system: &str) -> Result<String, String> {
+    gemini_timeout(key, contents, system, 30)
 }
 
 pub fn plain(s: &str) -> String {
@@ -170,26 +178,67 @@ pub fn ask(shared: Arc<Shared>, question: String) {
 
 pub fn translate(shared: Arc<Shared>, text: String, to: String) {
     let key = shared.cfg.lock().unwrap().gemini_key.trim().to_string();
+    let seq = TR_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     shared.ai.lock().unwrap().tr_busy = true;
     std::thread::spawn(move || {
-        let lang = LANGS.iter().find(|l| l.0 == to).map(|l| l.1).unwrap_or("İngilizce");
-        let (out, note) = if !key.is_empty() {
-            let c = json!([{"role": "user", "parts": [{"text": text}]}]);
-            let sys = format!("Verilen metnin kaynak dilini otomatik algıla ve anlamını, tonunu ve satır yapısını koruyarak doğal ve doğru bir şekilde {lang} diline çevir. Yalnızca çeviriyi yaz, başka hiçbir açıklama ekleme.");
-            match gemini(&key, c, &sys) {
-                Ok(t) => (t.trim().to_string(), "Çeviri: Gemini".to_string()),
-                Err(_) => free_translate(&text, &to, lang),
-            }
-        } else {
-            free_translate(&text, &to, lang)
-        };
+        let (out, note, src_code) = run_translate(&text, &to, &key);
+        if TR_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
         let mut a = shared.ai.lock().unwrap();
         a.tr_busy = false;
         a.tr_out = out;
         a.tr_note = note;
+        a.tr_src = src_code;
         drop(a);
         notify();
     });
+}
+
+fn base_lang(code: &str) -> String {
+    code.split(['-', '_']).next().unwrap_or(code).to_ascii_lowercase()
+}
+
+fn run_translate(text: &str, to: &str, key: &str) -> (String, String, String) {
+    let mut target = to.to_string();
+    if let Some((mut res, mut src)) = google_translate(text, &target).or_else(|| google_gtx(text, &target)) {
+        if let Some(s) = &src {
+            let bs = base_lang(s);
+            if bs == target {
+                let alt = if target == "tr" { "en" } else { "tr" };
+                if let Some((r2, s2)) = google_translate(text, alt).or_else(|| google_gtx(text, alt)) {
+                    target = alt.to_string();
+                    res = r2;
+                    src = s2.or(Some(bs));
+                }
+            }
+        }
+        let to_name = lang_name(&target);
+        let src_code = src.as_deref().map(base_lang).unwrap_or_default();
+        let note = match &src {
+            Some(s) => format!("{} → {to_name}", lang_name(s)),
+            None => format!("Çeviri → {to_name}"),
+        };
+        return (res, note, src_code);
+    }
+    if let Some((res, src)) = mymemory(text, &target) {
+        let to_name = lang_name(&target);
+        let src_code = src.as_deref().map(base_lang).unwrap_or_default();
+        let note = match &src {
+            Some(s) => format!("{} → {to_name}", lang_name(s)),
+            None => format!("MyMemory → {to_name}"),
+        };
+        return (res, note, src_code);
+    }
+    if !key.is_empty() {
+        let to_name = lang_name(&target);
+        let c = json!([{"role": "user", "parts": [{"text": text}]}]);
+        let sys = format!("Verilen metnin kaynak dilini otomatik algıla ve anlamını, tonunu ve satır yapısını koruyarak doğal ve doğru bir şekilde {to_name} diline çevir. Yalnızca çeviriyi yaz, başka hiçbir açıklama ekleme.");
+        if let Ok(t) = gemini_timeout(key, c, &sys, 12) {
+            return (t.trim().to_string(), format!("Gemini → {to_name}"), String::new());
+        }
+    }
+    (crate::i18n::trs("Çevrilemedi (internet?)"), String::new(), String::new())
 }
 
 fn lang_name(code: &str) -> String {
@@ -211,22 +260,42 @@ fn lang_name(code: &str) -> String {
     }
 }
 
-fn free_translate(text: &str, to: &str, to_name: &str) -> (String, String) {
-    if let Some((res, src)) = google_translate(text, to) {
-        let note = match src {
-            Some(s) => format!("{} → {to_name}", lang_name(&s)),
-            None => format!("Google Çeviri → {to_name}"),
-        };
-        return (res, note);
+fn google_gtx(text: &str, to: &str) -> Option<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut detected: Option<String> = None;
+    for chunk in split_chunks(text, 1200) {
+        if chunk.trim().is_empty() {
+            out.push(chunk);
+            continue;
+        }
+        let v: Value = ureq::get("https://translate.googleapis.com/translate_a/single")
+            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .query("client", "gtx")
+            .query("sl", "auto")
+            .query("tl", to)
+            .query("dt", "t")
+            .query("q", &chunk)
+            .timeout(Duration::from_secs(10))
+            .call()
+            .ok()?
+            .into_json()
+            .ok()?;
+        let segs = v.get(0)?.as_array()?;
+        let mut piece = String::new();
+        for seg in segs {
+            if let Some(s) = seg.get(0).and_then(|x| x.as_str()) {
+                piece.push_str(s);
+            }
+        }
+        if detected.is_none() {
+            detected = v.get(2).and_then(|x| x.as_str()).map(|s| s.to_string());
+        }
+        if piece.is_empty() {
+            return None;
+        }
+        out.push(piece);
     }
-    if let Some((res, src)) = mymemory(text, to) {
-        let note = match src {
-            Some(s) => format!("{} → {to_name}", lang_name(&s)),
-            None => format!("MyMemory → {to_name}"),
-        };
-        return (res, note);
-    }
-    (crate::i18n::trs("Çevrilemedi (internet?)"), String::new())
+    if out.is_empty() { None } else { Some((out.join("\n"), detected)) }
 }
 
 fn split_chunks(text: &str, limit: usize) -> Vec<String> {

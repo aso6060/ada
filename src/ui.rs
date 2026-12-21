@@ -169,7 +169,7 @@ impl App {
         };
         match self.pill_mode {
             PillMode::Tucked => {}
-            PillMode::Flash | PillMode::Water | PillMode::LowBat | PillMode::Charging | PillMode::Recording | PillMode::Job | PillMode::Meeting => {
+            PillMode::Flash | PillMode::Water | PillMode::LowBat | PillMode::Goal | PillMode::Charging | PillMode::Recording | PillMode::Job | PillMode::Meeting => {
                 self.draw_pill_extra(rect(l, t, r - l, h));
             }
             PillMode::Peek => {
