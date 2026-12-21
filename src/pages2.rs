@@ -924,21 +924,31 @@ impl App {
     }
 
     fn set_island(&mut self, r: Rect) -> f32 {
+        let th = self.th;
         let w = r.right - r.left;
         let mut y = r.top;
-        self.section(r.left, y, w, "AÇILMA VE KAPANMA");
+        self.section(r.left, y, w, "FARE ÜZERİNE GELİNCE");
         y += 24.0;
-        if let Some(i) = self.segmented(rect(r.left, y, w, 34.0), &["Paneli aç", "Sadece büyü", "Bir şey yapma"], self.cfg.hover_mode as usize) {
+        if let Some(i) = self.segmented(rect(r.left, y, w, 34.0), &["Üzerine gelince aç", "Tıklayınca aç (büyüt)", "Tıklayınca aç (sabit)"], self.cfg.hover_mode as usize) {
             self.cfg.hover_mode = i as u8;
             self.save_cfg();
         }
-        y += 42.0;
-        let d1 = self.stepper(rect(r.left, y, w, 40.0), "Açılma gecikmesi", &format!("{} ms", self.cfg.hover_delay));
-        if d1 != 0 {
-            self.cfg.hover_delay = (self.cfg.hover_delay as i32 + d1 * 50).clamp(0, 1500) as u32;
-            self.save_cfg();
+        y += 38.0;
+        let hdesc = match self.cfg.hover_mode {
+            1 => "Fareyi getirince panel açılmaz, ada hafifçe büyür; açmak için adaya tıkla.",
+            2 => "Fareyi getirince hareket etmez; paneli açmak için adaya tıkla.",
+            _ => "Fareyi adanın üzerine getirince panel otomatik olarak açılır.",
+        };
+        self.gfx.text(hdesc, rect(r.left + 2.0, y, w - 4.0, 18.0), 11.0, 450, th.muted(0.95), Align::Left);
+        y += 24.0;
+        if self.cfg.hover_mode == 0 {
+            let d1 = self.stepper(rect(r.left, y, w, 40.0), "Açılma gecikmesi", &format!("{} ms", self.cfg.hover_delay));
+            if d1 != 0 {
+                self.cfg.hover_delay = (self.cfg.hover_delay as i32 + d1 * 50).clamp(0, 1500) as u32;
+                self.save_cfg();
+            }
+            y += 46.0;
         }
-        y += 46.0;
         let d2 = self.stepper(rect(r.left, y, w, 40.0), "Kapanma gecikmesi", &format!("{} ms", self.cfg.collapse_delay));
         if d2 != 0 {
             self.cfg.collapse_delay = (self.cfg.collapse_delay as i32 + d2 * 50).clamp(50, 3000) as u32;

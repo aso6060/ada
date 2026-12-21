@@ -1701,7 +1701,12 @@ impl Pop {
         let Some(a) = self.apps_bg.get(i).cloned() else { return };
         unsafe {
             let Ok(m) = CreatePopupMenu() else { return };
-            for (id, t) in [(1usize, "Aç"), (2, "Kapat"), (3, "Zorla kapat"), (4, "Dosya konumunu aç")] {
+            for (id, t) in [(1usize, "Aç"), (4, "Dosya konumunu aç")] {
+                let s = crate::i18n::tr(t).to_string();
+                let _ = AppendMenuW(m, MF_STRING, id, &HSTRING::from(s));
+            }
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+            for (id, t) in [(2usize, "Kapat"), (3, "Zorla kapat")] {
                 let s = crate::i18n::tr(t).to_string();
                 let _ = AppendMenuW(m, MF_STRING, id, &HSTRING::from(s));
             }

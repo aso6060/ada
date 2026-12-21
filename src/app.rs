@@ -1211,7 +1211,13 @@ impl App {
         self.open.step(dt, k * 0.9, 1.0);
         self.hover.step(dt, k * 1.4, 0.72);
 
-        let (gw, gh) = if crate::web::visible() { (0.0, 0.0) } else if self.cfg.hover_mode == 1 { (44.0, 10.0) } else { (12.0, 3.0) };
+        let (gw, gh) = if crate::web::visible() || self.cfg.hover_mode == 2 {
+            (0.0, 0.0)
+        } else if self.cfg.hover_mode == 1 {
+            (36.0, 8.0)
+        } else {
+            (12.0, 3.0)
+        };
         let w = self.w.pos + self.hover.pos * gw;
         let h = self.h.pos + self.hover.pos * gh;
         let r = self.radius.pos.min(h / 2.0).max(3.0);
@@ -1326,6 +1332,9 @@ impl App {
             if self.stowed {
                 self.stowed = false;
                 self.tucked = false;
+                if self.cfg.hover_mode != 0 {
+                    self.set_expanded(true);
+                }
                 return;
             }
             match self.pill_mode {
@@ -1811,7 +1820,8 @@ impl App {
                         let _ = GetCursorPos(&mut pt);
                     }
                     let (dx, dy) = (pt.x - d.start_cursor.x, pt.y - d.start_cursor.y);
-                    if !d.moved && (dx.abs() > 5 || dy.abs() > 5) {
+                    let thresh = if self.expanded { 5 } else { 11 };
+                    if !d.moved && (dx.abs() > thresh || dy.abs() > thresh) {
                         d.moved = true;
                     }
                     if d.moved {
