@@ -51,16 +51,18 @@ impl App {
             let rr = radius.min((isl.bottom - isl.top) / 2.0);
             let body = Rect { top: isl.top - rr, ..isl };
             self.gfx.fill_rr_grad(body, rr, rgba(top, a), rgba(bot, a));
-            let fl = 10.0f32;
+            let fl = ((isl.bottom - isl.top) * 0.5).clamp(0.0, 10.0);
             let c = rgba(top, a);
-            for side in [-1.0f32, 1.0] {
-                let x0 = if side < 0.0 { isl.left } else { isl.right };
-                let mut pts = vec![(x0, isl.top), (x0, isl.top + fl)];
-                for i in 0..=10 {
-                    let ang = (i as f32 / 10.0) * std::f32::consts::FRAC_PI_2;
-                    pts.push((x0 + side * fl - side * fl * ang.cos(), isl.top + fl - fl * ang.sin()));
+            if fl >= 2.0 {
+                for side in [-1.0f32, 1.0] {
+                    let x0 = if side < 0.0 { isl.left } else { isl.right };
+                    let mut pts = vec![(x0, isl.top), (x0, isl.top + fl)];
+                    for i in 0..=10 {
+                        let ang = (i as f32 / 10.0) * std::f32::consts::FRAC_PI_2;
+                        pts.push((x0 + side * fl - side * fl * ang.cos(), isl.top + fl - fl * ang.sin()));
+                    }
+                    self.gfx.polygon(&pts, c);
                 }
-                self.gfx.polygon(&pts, c);
             }
         } else {
             self.gfx.fill_rr_grad(isl, radius, rgba(top, a), rgba(bot, a));

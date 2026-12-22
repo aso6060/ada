@@ -1085,7 +1085,7 @@ impl App {
         let ps = self.cfg.pill_scale.clamp(70, 160) as f32 / 100.0;
         if self.tucked {
             self.pill_mode = PillMode::Tucked;
-            return (120.0, 7.0);
+            return (120.0, 5.0);
         }
         let peek_on = self.peek.as_ref().map(|p| p.1.elapsed().as_millis() < 4500).unwrap_or(false);
         let water_on = self.water_alert.map(|t| t.elapsed().as_millis() < crate::water::WATER_ALERT_MS || (self.hovered && self.pill_mode == PillMode::Water)).unwrap_or(false);
@@ -1127,17 +1127,17 @@ impl App {
         let urgent = matches!(self.pill_mode, PillMode::Water | PillMode::LowBat | PillMode::Goal | PillMode::Peek | PillMode::Flash | PillMode::Volume | PillMode::Charging);
         if self.cfg.shrink_maximized && self.over_max && !urgent && !self.hovered && !self.expanded && self.drop_hover.is_none() {
             self.pill_mode = PillMode::Tucked;
-            return (120.0, 7.0);
+            return (120.0, 5.0);
         }
         if self.pill_mode == PillMode::Idle && !self.hovered && !self.expanded && self.drop_hover.is_none() {
             if self.cfg.idle_mode == 3 {
                 self.ghost = true;
                 self.pill_mode = PillMode::Tucked;
-                return (120.0, 7.0);
+                return (120.0, 5.0);
             }
             if self.cfg.idle_mode == 1 {
                 self.pill_mode = PillMode::Tucked;
-                return (120.0, 7.0);
+                return (120.0, 5.0);
             }
             if self.cfg.idle_mode == 2 {
                 self.idle_empty = true;
@@ -1265,24 +1265,24 @@ impl App {
     }
 
     fn update_region(&mut self, cx: f32, top: f32, w: f32, h: f32, r: f32, gw: f32, gh: f32) {
-        let tw = (self.w.target + gw).max(w);
-        let th = (self.h.target + gh).max(h);
+        let compact = (self.tucked || self.pill_mode == PillMode::Tucked) && !self.expanded;
+        let tw = if compact { self.w.target.max(w) } else { (self.w.target + gw).max(w) };
+        let th = if compact { self.h.target.max(h) } else { (self.h.target + gh).max(h) };
         let s = self.scale;
         let tcx = cx.clamp(tw / 2.0 + 2.0, CANVAS_W - tw / 2.0 - 2.0);
         let l = ((tcx - tw / 2.0 - 1.0) * s).floor() as i32;
-        let compact = self.tucked || self.pill_mode == PillMode::Tucked;
         let t = if top <= TOP_GAP + 2.0 { 0 } else { ((top - 1.0) * s).floor().max(0.0) as i32 };
         let rr = ((tcx + tw / 2.0 + 1.0) * s).ceil() as i32;
-        let extra = if compact { 12.0 } else { 1.0 };
-        let b = ((top + th + extra) * s).ceil() as i32;
+        let b = if compact { ((top + th).max(4.0) * s).ceil() as i32 } else { ((top + th + 1.0) * s).ceil() as i32 };
         let rad = ((r * 2.0 + 2.0) * s) as i32;
-        let key = (l, t, rr, b, rad + self.notch_on as i32 * 10000);
+        let wing_on = self.notch_on && !compact;
+        let key = (l, t, rr, b, rad + wing_on as i32 * 10000);
         if key != self.region {
             self.region = key;
             unsafe {
                 let top = if self.notch_on { t - rad } else { t };
                 let rgn = CreateRoundRectRgn(l, top, rr + 1, b + 1, rad, rad);
-                if self.notch_on {
+                if wing_on {
                     let fl = (10.0 * s) as i32;
                     let wing = CreateRectRgn(l - fl, t, rr + fl + 1, t + fl + 1);
                     let _ = CombineRgn(rgn, rgn, wing, RGN_OR);
@@ -1295,10 +1295,10 @@ impl App {
 
     fn in_island(&self, p: (f32, f32)) -> bool {
         let r = self.island;
-        let compact = self.tucked || self.pill_mode == PillMode::Tucked;
-        let pad = if compact { 12.0 } else { 0.0 };
+        let compact = (self.tucked || self.pill_mode == PillMode::Tucked) && !self.expanded;
         let top = if r.top <= TOP_GAP + 2.0 { 0.0 } else { r.top };
-        p.0 >= r.left && p.0 <= r.right && p.1 >= top && p.1 <= r.bottom + pad
+        let bot = if compact { r.top + (r.bottom - r.top).min(5.0) } else { r.bottom };
+        p.0 >= r.left && p.0 <= r.right && p.1 >= top && p.1 <= bot
     }
 
     pub fn cursor_in_island(&self) -> bool {
@@ -1690,8 +1690,8 @@ impl App {
                 let _ = GetCursorPos(&mut pt);
             }
             let mon = platform::monitor_rect_at(self.anchor.0, self.anchor.1);
-            let near_x = (pt.x - self.anchor.0).abs() <= (110.0 * self.scale) as i32;
-            let near_y = pt.y >= mon.top && pt.y <= mon.top + 4;
+            let near_x = (pt.x - self.anchor.0).abs() <= (64.0 * self.scale) as i32;
+            let near_y = pt.y >= mon.top && pt.y <= mon.top + 2;
             if near_x && near_y {
                 self.stowed = false;
                 self.tucked = false;
