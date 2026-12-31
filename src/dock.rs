@@ -1,7 +1,7 @@
 use crate::gfx::{inset, rect, rgba, Align, Gfx, Rect};
 use crate::Shared;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::*;
@@ -16,6 +16,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const AMBER: [f32; 3] = [0.95, 0.62, 0.10];
 const T_POLL: usize = 1;
 const T_ANIM: usize = 2;
 const T_THUMB: usize = 3;
@@ -40,6 +41,8 @@ pub struct Opts {
     pub size: f32,
     pub glass: [f32; 3],
     pub ink: [f32; 3],
+    pub wheel: bool,
+    pub follow: bool,
 }
 
 #[derive(Clone)]
@@ -52,6 +55,8 @@ struct Item {
     active: bool,
     badge: u32,
     win_icon_first: bool,
+    hung: bool,
+    flash: bool,
 }
 
 struct Dock {
@@ -83,6 +88,9 @@ struct Dock {
     bub_a: f32,
     dirty: bool,
     asleep: bool,
+    menu: bool,
+    /// Dikkat isteyen (görev çubuğunda yanıp sönen) pencereler.
+    flash: HashSet<isize>,
 }
 
 struct ThumbCard {
@@ -190,7 +198,7 @@ fn exe_path_raw(pid: u32) -> Option<String> {
     }
 }
 
-fn title(h: HWND) -> String {
+pub fn title(h: HWND) -> String {
     let mut b = [0u16; 256];
     let n = unsafe { GetWindowTextW(h, &mut b) } as usize;
     String::from_utf16_lossy(&b[..n])
@@ -201,12 +209,39 @@ fn cloaked(h: HWND) -> bool {
     unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as _, 4).is_ok() && v != 0 }
 }
 
-struct WinEntry {
-    hwnd: HWND,
+#[derive(Clone)]
+pub struct WinEntry {
+    pub hwnd: HWND,
     key: String,
     path: String,
-    name: String,
+    pub name: String,
     win_icon_first: bool,
+}
+
+/// Dock'un durduğu ekran. "Dock fareyi izlesin" kapalıyken ana ekran.
+static HOME: Mutex<(i32, i32)> = Mutex::new((0, 0));
+
+pub fn home_monitor() -> windows::Win32::Graphics::Gdi::HMONITOR {
+    let (x, y) = *HOME.lock().unwrap();
+    unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY) }
+}
+
+/// Pencere öne gelince dock beklemeden güncellenir.
+pub fn poke() {
+    with_dock(|d| {
+        if !d.asleep {
+            d.refresh();
+        }
+    });
+}
+
+/// Alt+Tab için simge: dock'ta varsa oradaki, yoksa pencereden okunur.
+pub fn icon_for(gfx: &Gfx, w: &WinEntry) -> Option<ID2D1Bitmap> {
+    if let Some(b) = with_dock(|d| d.icons.get(&w.key).cloned().flatten()).flatten() {
+        return Some(b);
+    }
+    let it = Item { key: w.key.clone(), path: w.path.clone(), name: w.name.clone(), wins: vec![w.hwnd], pinned: false, active: false, badge: 0, win_icon_first: w.win_icon_first, hung: false, flash: false };
+    load_icon(gfx, &it)
 }
 
 fn win_prop_str(h: HWND, pid: u32) -> Option<String> {
@@ -220,7 +255,7 @@ fn win_prop_str(h: HWND, pid: u32) -> Option<String> {
     }
 }
 
-fn app_windows(own: HWND) -> Vec<WinEntry> {
+pub fn app_windows(own: HWND) -> Vec<WinEntry> {
     struct Ctx(Vec<WinEntry>, HWND);
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
         let c = &mut *(lp.0 as *mut Ctx);
@@ -240,6 +275,11 @@ fn app_windows(own: HWND) -> Vec<WinEntry> {
         if pid == GetCurrentProcessId() {
             return TRUE;
         }
+        if let Some(e) = KNOWN.with(|k| k.borrow().get(&(h.0 as isize, pid)).filter(|e| e.0.elapsed().as_secs() < 8).map(|e| e.1.clone())) {
+            c.0.push(e);
+            return TRUE;
+        }
+        let before = c.0.len();
         let mut cls = [0u16; 64];
         let cn = GetClassNameW(h, &mut cls) as usize;
         if matches!(String::from_utf16_lossy(&cls[..cn]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
@@ -282,13 +322,30 @@ fn app_windows(own: HWND) -> Vec<WinEntry> {
                 win_icon_first: true,
             });
         }
+        if let Some(e) = c.0.get(before) {
+            KNOWN.with(|k| k.borrow_mut().insert((h.0 as isize, pid), (std::time::Instant::now(), e.clone())));
+        }
         TRUE
     }
     let mut c = Ctx(Vec::new(), own);
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut c as *mut _ as isize));
     }
+    KNOWN.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.len() > c.0.len() * 2 + 16 {
+            k.retain(|_, e| e.0.elapsed().as_secs() < 8);
+        }
+    });
     c.0
+}
+
+type Known = HashMap<(isize, u32), (std::time::Instant, WinEntry)>;
+
+// Her pencerenin uygulama kimliği başka sürece sorulur ve pahalıdır; dock saniyede
+// üç kez baktığı için cevap birkaç saniye saklanır.
+thread_local! {
+    static KNOWN: RefCell<Known> = RefCell::new(HashMap::new());
 }
 
 fn display_name(path: &str) -> String {
@@ -569,7 +626,7 @@ fn load_icon(gfx: &Gfx, it: &Item) -> Option<ID2D1Bitmap> {
     }
 }
 
-fn activate(h: HWND) {
+pub fn activate(h: HWND) {
     unsafe {
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
@@ -586,13 +643,23 @@ fn activate(h: HWND) {
     }
 }
 
+/// Windows'un pencere olaylarını (açıldı, kapandı, öne geldi, yanıp sönüyor) taşıyan mesajın numarası.
+fn shell_msg() -> u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) })
+}
+
 fn launch(path: &str, args: Option<&str>) {
+    launch_as(path, args, w!("open"))
+}
+
+fn launch_as(path: &str, args: Option<&str>, verb: PCWSTR) {
     if path.starts_with("uwp:") || path.starts_with("pwa:") || path.starts_with("pid:") {
         return;
     }
     unsafe {
         let a = args.map(HSTRING::from);
-        ShellExecuteW(None, w!("open"), &HSTRING::from(path), a.as_ref().map(|a| PCWSTR(a.as_ptr())).unwrap_or(PCWSTR::null()), None, SW_SHOWNORMAL);
+        ShellExecuteW(None, verb, &HSTRING::from(path), a.as_ref().map(|a| PCWSTR(a.as_ptr())).unwrap_or(PCWSTR::null()), None, SW_SHOWNORMAL);
     }
 }
 
@@ -602,7 +669,166 @@ fn post_main(msg: u32, wp: usize) {
     }
 }
 
+fn item_menu(h: HWND, it: &Item) {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        let add = |id: usize, s: &str, en: bool| {
+            let h = HSTRING::from(crate::i18n::trs(s));
+            let _ = AppendMenuW(m, if en { MF_STRING } else { MF_STRING | MF_GRAYED }, id, PCWSTR(h.as_ptr()));
+        };
+        add(1, &it.name, false);
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        if !it.path.starts_with("uwp:") && !it.path.starts_with("pwa:") && !it.path.starts_with("pid:") {
+            add(2, "Yeni pencere", true);
+            add(3, if it.pinned { "Dock'tan kaldır" } else { "Dock'a sabitle" }, true);
+            add(6, "Dosya konumunu aç", true);
+        }
+        if !it.wins.is_empty() {
+            add(4, if it.wins.len() > 1 { "Tüm pencereleri kapat" } else { "Pencereyi kapat" }, true);
+            add(5, "Görevi sonlandır", true);
+        }
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetForegroundWindow(h);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN, p.x, p.y, 0, h, None);
+        let _ = DestroyMenu(m);
+        match cmd.0 {
+            2 => launch(&it.path, None),
+            3 => {
+                with_dock(|d| {
+                    if let Some(x) = d.items.iter_mut().find(|x| x.key == it.key) {
+                        x.pinned = !it.pinned;
+                    }
+                    d.save_pins();
+                    d.refresh();
+                });
+            }
+            4 => {
+                for w in &it.wins {
+                    let _ = PostMessageW(*w, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            5 => {
+                for w in &it.wins {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(*w, Some(&mut pid));
+                    if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                        let _ = TerminateProcess(h, 1);
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+            6 => crate::platform::reveal(&it.path),
+            _ => {}
+        }
+    }
+}
+
+fn dock_menu(h: HWND) {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        let add = |id: usize, s: &str| {
+            let h = HSTRING::from(crate::i18n::trs(s));
+            let _ = AppendMenuW(m, MF_STRING, id, PCWSTR(h.as_ptr()));
+        };
+        add(1, "Görev Yöneticisi");
+        add(2, "Dock ayarları");
+        add(3, "Windows görev çubuğunu geri getir");
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        if let Ok(sub) = CreatePopupMenu() {
+            for (id, s) in [(10usize, "Yan yana iki"), (11, "Üç sütun"), (12, "Büyük ve iki küçük"), (13, "Izgara")] {
+                let t = HSTRING::from(crate::i18n::trs(s));
+                let _ = AppendMenuW(sub, MF_STRING, id, PCWSTR(t.as_ptr()));
+            }
+            let t = HSTRING::from(crate::i18n::trs("Pencereleri yerleştir"));
+            let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
+        }
+        if crate::platform::awake() {
+            add(20, "Uyanık kalmayı kapat");
+        } else {
+            add(21, "Bir saat uyanık kal");
+            add(22, "Kapatana kadar uyanık kal");
+        }
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        add(4, "Ada'yı yeniden başlat");
+        add(5, "Ada'dan çık");
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetForegroundWindow(h);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN, p.x, p.y, 0, h, None);
+        let _ = DestroyMenu(m);
+        match cmd.0 {
+            1 => crate::platform::task_manager(),
+            2 => post_main(crate::WM_APP_OPENTAB, 1),
+            3 => post_main(crate::WM_APP_OPENTAB, 2),
+            4 => post_main(crate::WM_APP_OPENTAB, 3),
+            5 => post_main(crate::WM_APP_QUIT, 0),
+            10 => crate::winlay::arrange(crate::winlay::Plan::Two),
+            11 => crate::winlay::arrange(crate::winlay::Plan::Three),
+            12 => crate::winlay::arrange(crate::winlay::Plan::BigLeft),
+            13 => crate::winlay::arrange(crate::winlay::Plan::Grid),
+            20 => crate::platform::stay_awake(None),
+            21 => crate::platform::stay_awake(Some(3600)),
+            22 => crate::platform::stay_awake(Some(u64::MAX / 4000)),
+            _ => {}
+        }
+    }
+}
+
+fn with_dock<R>(f: impl FnOnce(&mut Dock) -> R) -> Option<R> {
+    D.with(|d| d.try_borrow_mut().ok().and_then(|mut d| d.as_mut().map(f)))
+}
+
+pub fn recover() {
+    with_dock(|d| {
+        if d.gfx.recover() {
+            d.icons.clear();
+            d.refresh();
+            d.layout();
+            d.draw();
+        }
+    });
+}
+
+// Menü açıkken Dock ödünçte kalmamalı: yoksa fare ve zamanlayıcı mesajları
+// kaybolur, dock takılı kalır.
+fn right_click(h: HWND, lp: LPARAM) {
+    enum Hit {
+        Start,
+        Item(Box<Item>),
+        Empty,
+    }
+    let hit = with_dock(|d| {
+        let p = d.pt(lp);
+        d.close_thumb();
+        if crate::gfx::contains(d.start_r, p) {
+            return Hit::Start;
+        }
+        d.menu = true;
+        match d.item_at(p).and_then(|i| d.items.get(i)) {
+            Some(it) => Hit::Item(Box::new(it.clone())),
+            None => Hit::Empty,
+        }
+    });
+    match hit {
+        Some(Hit::Start) => crate::quick2::keys(&[VK_LWIN, VIRTUAL_KEY(0x58)]),
+        Some(Hit::Item(it)) => item_menu(h, &it),
+        Some(Hit::Empty) => dock_menu(h),
+        None => return,
+    }
+    with_dock(|d| {
+        d.menu = false;
+        d.tracking = false;
+        d.sync_mouse();
+        d.decide_shown();
+    });
+}
+
 extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_RBUTTONUP {
+        right_click(h, lp);
+        return LRESULT(0);
+    }
     let r = D.with(|d| {
         let Ok(mut d) = d.try_borrow_mut() else { return None };
         d.as_mut().and_then(|x| x.handle(msg, wp, lp))
@@ -776,7 +1002,7 @@ pub fn sync(shared: &Arc<Shared>, on: bool, o: Opts, pins: Vec<String>) {
     ON.store(on, Ordering::Release);
     crate::dockpop::sync(shared, on, o);
     D.with(|d| {
-        let mut d = d.borrow_mut();
+        let Ok(mut d) = d.try_borrow_mut() else { return };
         if !on {
             if let Some(dk) = d.take() {
                 dk.destroy();
@@ -829,8 +1055,13 @@ pub fn sync(shared: &Arc<Shared>, on: bool, o: Opts, pins: Vec<String>) {
             bub_a: 0.0,
             dirty: true,
             asleep: false,
+            menu: false,
+            flash: HashSet::new(),
         };
         crate::dnd::register(h);
+        unsafe {
+            let _ = RegisterShellHookWindow(h);
+        }
         dk.layout();
         dk.refresh();
         unsafe {
@@ -852,8 +1083,9 @@ pub fn anim_tick(dt: f32) -> bool {
 }
 
 pub fn shutdown() {
+    crate::dockpop::shutdown();
     D.with(|d| {
-        if let Some(dk) = d.borrow_mut().take() {
+        if let Some(dk) = d.try_borrow_mut().ok().and_then(|mut d| d.take()) {
             dk.destroy();
         }
     });
@@ -873,9 +1105,11 @@ impl Dock {
     fn destroy(mut self) {
         self.close_thumb();
         self.appbar_remove();
-        crate::dnd::unregister(self.hwnd);
+        let h = self.hwnd;
+        crate::dnd::unregister(h);
+        drop(self);
         unsafe {
-            let _ = DestroyWindow(self.hwnd);
+            let _ = DestroyWindow(h);
         }
         DOCK_HWND.store(0, Ordering::Relaxed);
     }
@@ -997,30 +1231,34 @@ impl Dock {
         for p in &pins {
             let key = p.to_lowercase();
             let wlist = open_map.remove(&key).map(|(_, _, _, ws)| prev_wins(&key, ws)).unwrap_or_default();
-            items.push(Item { key, path: p.clone(), name: display_name(p), wins: wlist, pinned: true, active: false, badge: 0, win_icon_first: false });
+            items.push(Item { key, path: p.clone(), name: display_name(p), wins: wlist, pinned: true, active: false, badge: 0, win_icon_first: false, hung: false, flash: false });
         }
         for old in &self.items {
             if let Some((p, name, wif, ws)) = open_map.remove(&old.key) {
                 let wlist = prev_wins(&old.key, ws);
-                items.push(Item { key: old.key.clone(), name, path: p, wins: wlist, pinned: false, active: false, badge: 0, win_icon_first: wif });
+                items.push(Item { key: old.key.clone(), name, path: p, wins: wlist, pinned: false, active: false, badge: 0, win_icon_first: wif, hung: false, flash: false });
             }
         }
         for key in open_order {
             if let Some((p, name, wif, ws)) = open_map.remove(&key) {
-                items.push(Item { key, name, path: p, wins: ws, pinned: false, active: false, badge: 0, win_icon_first: wif });
+                items.push(Item { key, name, path: p, wins: ws, pinned: false, active: false, badge: 0, win_icon_first: wif, hung: false, flash: false });
             }
         }
-        let notes = self.shared.winnotif.lock().unwrap().list.clone();
         let seen = *self.shared.winnotif_seen.lock().unwrap();
+        self.flash.retain(|w| HWND(*w as _) != fg && unsafe { IsWindow(HWND(*w as _)) }.as_bool());
+        let notes = self.shared.winnotif.lock().unwrap();
         for it in items.iter_mut() {
             it.active = it.wins.contains(&fg);
+            it.flash = it.wins.iter().any(|w| self.flash.contains(&(w.0 as isize)));
+            it.hung = it.wins.iter().any(|w| unsafe { IsHungAppWindow(*w) }.as_bool());
             let stem = std::path::Path::new(&it.path).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
             if stem.len() >= 3 {
-                it.badge = notes.iter().filter(|n| n.time > seen && (n.aumid.to_lowercase().contains(&stem) || n.app.to_lowercase() == it.name.to_lowercase())).count() as u32;
+                it.badge = notes.list.iter().filter(|n| n.time > seen && (n.aumid.to_lowercase().contains(&stem) || n.app.to_lowercase() == it.name.to_lowercase())).count() as u32;
             }
         }
+        drop(notes);
         let mut changed = items.len() != self.items.len()
-            || items.iter().zip(&self.items).any(|(a, b)| a.key != b.key || a.wins.len() != b.wins.len() || a.active != b.active || a.badge != b.badge || a.pinned != b.pinned);
+            || items.iter().zip(&self.items).any(|(a, b)| a.key != b.key || a.wins.len() != b.wins.len() || a.active != b.active || a.hung != b.hung || a.flash != b.flash || a.badge != b.badge || a.pinned != b.pinned);
         self.items = items;
         for it in self.items.clone() {
             let need = match self.icons.get(&it.key) {
@@ -1050,7 +1288,7 @@ impl Dock {
 
     fn monitor(&self) -> (RECT, f32) {
         unsafe {
-            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mon = home_monitor();
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(mon, &mut mi);
             let (mut dx, mut dy) = (96u32, 96u32);
@@ -1196,7 +1434,7 @@ impl Dock {
             2 => true,
             _ => self.overlapped(),
         };
-        let want = !hide || near || (self.shown > 0.5 && (inside || in_tray)) || crate::dockpop::pop_open() || self.thumb.is_some() || self.dragging.is_some();
+        let want = !hide || near || self.menu || (self.shown > 0.5 && (inside || in_tray)) || crate::dockpop::pop_open() || self.thumb.is_some() || self.dragging.is_some();
         if want != self.want_shown {
             self.want_shown = want;
             unsafe {
@@ -1207,6 +1445,40 @@ impl Dock {
                 }
             }
             crate::dockpop::request_anim();
+        }
+    }
+
+    fn cursor_inside(&self) -> bool {
+        unsafe {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let mut r = RECT::default();
+            GetWindowRect(self.hwnd, &mut r).is_ok() && pt_in(&r, p.x, p.y)
+        }
+    }
+
+    fn clear_mouse(&mut self) {
+        self.tracking = false;
+        self.mouse = None;
+        self.hover_item = None;
+        self.down = None;
+        self.dragging = None;
+        self.dirty = true;
+        crate::dockpop::request_anim();
+    }
+
+    // WM_MOUSELEAVE her zaman gelmez (menü, UAC, ekran kilidi); durumu gerçek imleçle eşitle.
+    fn sync_mouse(&mut self) {
+        if self.menu || unsafe { GetCapture() } == self.hwnd || self.cursor_inside() {
+            return;
+        }
+        if self.mouse.is_some() || self.dragging.is_some() {
+            self.clear_mouse();
+        }
+        if self.thumb.is_some() && !self.cursor_in_thumb() {
+            unsafe {
+                let _ = SetTimer(self.hwnd, T_THUMB, 350, None);
+            }
         }
     }
 
@@ -1287,6 +1559,8 @@ impl Dock {
             }
             if it.active {
                 g.fill_rr(inset(r, 3.0), 14.0, rgba(text, 0.10));
+            } else if it.flash {
+                g.fill_rr(inset(r, 3.0), 14.0, rgba(AMBER, 0.24));
             }
             let lift = 3.0 * hv;
             let (lx, ly) = match o.pos {
@@ -1306,7 +1580,7 @@ impl Dock {
                 }
             }
             if !it.wins.is_empty() {
-                let wdt = if it.active { 14.0 } else { 6.0 };
+                let wdt = if it.active || it.flash { 14.0 } else { 6.0 };
                 let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
                 let ind = match o.pos {
                     1 => rect(cx - wdt / 2.0, r.top + 1.0, wdt, 3.0),
@@ -1314,7 +1588,17 @@ impl Dock {
                     3 => rect(r.right - 4.0, cy - wdt / 2.0, 3.0, wdt),
                     _ => rect(cx - wdt / 2.0, r.bottom - 4.0, wdt, 3.0),
                 };
-                g.fill_rr(ind, 1.5, rgba(if it.active { o.accent } else { text }, if it.active { 1.0 } else { 0.5 }));
+                let (c, a) = match (it.active, it.flash) {
+                    (true, _) => (o.accent, 1.0),
+                    (_, true) => (AMBER, 1.0),
+                    _ => (text, 0.5),
+                };
+                g.fill_rr(ind, 1.5, rgba(c, a));
+            }
+            if it.hung {
+                let (bx, by) = (r.right - 12.0, r.bottom - 14.0);
+                g.circle(bx, by, 7.5, rgba(AMBER, 1.0));
+                g.text_raw("!", rect(bx - 7.0, by - 8.0, 14.0, 16.0), 10.5, 800, rgba([0.1; 3], 1.0), Align::Center);
             }
             if it.badge > 0 {
                 let (bx, by) = (r.right - 12.0, r.top + 10.0);
@@ -1366,6 +1650,12 @@ impl Dock {
 
     fn click_item(&mut self, i: usize) {
         let Some(it) = self.items.get(i).cloned() else { return };
+        let down = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) } < 0;
+        // Windows görev çubuğundaki gibi: Shift yeni pencere, Ctrl+Shift yönetici olarak.
+        if down(VK_SHIFT) {
+            launch_as(&it.path, None, if down(VK_CONTROL) { w!("runas") } else { w!("open") });
+            return;
+        }
         if it.wins.is_empty() {
             launch(&it.path, None);
             return;
@@ -1384,92 +1674,36 @@ impl Dock {
         }
     }
 
+    fn follow_mouse(&mut self) {
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        let want = if self.o.follow { (p.x, p.y) } else { (0, 0) };
+        let moved = unsafe { MonitorFromPoint(POINT { x: want.0, y: want.1 }, MONITOR_DEFAULTTOPRIMARY) } != home_monitor();
+        if moved && self.dragging.is_none() && !self.menu {
+            *HOME.lock().unwrap() = want;
+            self.close_thumb();
+            self.layout();
+            self.draw();
+            crate::dockpop::relocate();
+        }
+    }
+
+    /// Simge üstünde tekerlek: yalnız o uygulamanın sesi.
+    fn wheel(&mut self, delta: i32) {
+        let Some(it) = self.mouse.and_then(|m| self.item_at(m)).and_then(|i| self.items.get(i)) else { return };
+        let stem = std::path::Path::new(&it.path).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let Some(s) = crate::audio::sessions().into_iter().find(|s| s.key == stem) else { return };
+        let v = (s.vol + delta as f32 / 120.0 * 0.05).clamp(0.0, 1.0);
+        crate::audio::set_app_volume(&s.key, v);
+        self.shared.events.lock().unwrap().push(crate::AppEvent::Flash(format!("{} · %{:.0}", it.name, v * 100.0), if v == 0.0 { '\u{E74F}' } else { '\u{E767}' }));
+        crate::notify();
+    }
+
     fn save_pins(&self) {
         *PINS.lock().unwrap() = self.items.iter().filter(|i| i.pinned).map(|i| i.path.clone()).collect();
         post_main(WM_APP_DOCKSAVE, 0);
-    }
-
-    fn item_menu(&mut self, i: usize) {
-        let Some(it) = self.items.get(i).cloned() else { return };
-        unsafe {
-            let Ok(m) = CreatePopupMenu() else { return };
-            let add = |id: usize, s: &str, en: bool| {
-                let h = HSTRING::from(crate::i18n::trs(s));
-                let _ = AppendMenuW(m, if en { MF_STRING } else { MF_STRING | MF_GRAYED }, id, PCWSTR(h.as_ptr()));
-            };
-            add(1, &it.name, false);
-            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-            if !it.path.starts_with("uwp:") && !it.path.starts_with("pwa:") && !it.path.starts_with("pid:") {
-                add(2, "Yeni pencere", true);
-                add(3, if it.pinned { "Dock'tan kaldır" } else { "Dock'a sabitle" }, true);
-                add(6, "Dosya konumunu aç", true);
-            }
-            if !it.wins.is_empty() {
-                add(4, if it.wins.len() > 1 { "Tüm pencereleri kapat" } else { "Pencereyi kapat" }, true);
-                add(5, "Görevi sonlandır", true);
-            }
-            let mut p = POINT::default();
-            let _ = GetCursorPos(&mut p);
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN, p.x, p.y, 0, self.hwnd, None);
-            let _ = DestroyMenu(m);
-            match cmd.0 {
-                2 => launch(&it.path, None),
-                3 => {
-                    if let Some(x) = self.items.get_mut(i) {
-                        x.pinned = !x.pinned;
-                    }
-                    self.save_pins();
-                    self.refresh();
-                }
-                4 => {
-                    for w in &it.wins {
-                        let _ = PostMessageW(*w, WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                }
-                5 => {
-                    for w in &it.wins {
-                        let mut pid = 0u32;
-                        GetWindowThreadProcessId(*w, Some(&mut pid));
-                        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                            let _ = TerminateProcess(h, 1);
-                            let _ = CloseHandle(h);
-                        }
-                    }
-                }
-                6 => crate::platform::reveal(&it.path),
-                _ => {}
-            }
-        }
-    }
-
-    fn dock_menu(&mut self) {
-        unsafe {
-            let Ok(m) = CreatePopupMenu() else { return };
-            let add = |id: usize, s: &str| {
-                let h = HSTRING::from(crate::i18n::trs(s));
-                let _ = AppendMenuW(m, MF_STRING, id, PCWSTR(h.as_ptr()));
-            };
-            add(1, "Görev Yöneticisi");
-            add(2, "Dock ayarları");
-            add(3, "Windows görev çubuğunu geri getir");
-            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-            add(4, "Ada'yı yeniden başlat");
-            add(5, "Ada'dan çık");
-            let mut p = POINT::default();
-            let _ = GetCursorPos(&mut p);
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN, p.x, p.y, 0, self.hwnd, None);
-            let _ = DestroyMenu(m);
-            match cmd.0 {
-                1 => crate::platform::task_manager(),
-                2 => post_main(crate::WM_APP_OPENTAB, 1),
-                3 => post_main(crate::WM_APP_OPENTAB, 2),
-                4 => post_main(crate::WM_APP_OPENTAB, 3),
-                5 => post_main(crate::WM_APP_QUIT, 0),
-                _ => {}
-            }
-        }
     }
 
     fn open_thumb(&mut self, i: usize) {
@@ -1558,7 +1792,33 @@ impl Dock {
         ((lp.0 & 0xffff) as i16 as f32 / self.scale, ((lp.0 >> 16) & 0xffff) as i16 as f32 / self.scale)
     }
 
+    /// Pencere olayları; dock böylece bir sonraki taramayı beklemeden güncellenir.
+    fn shell_event(&mut self, code: usize, win: isize) {
+        const CREATED: usize = 1;
+        const DESTROYED: usize = 2;
+        const ACTIVATED: usize = 4;
+        const RUDE_ACTIVATED: usize = 0x8004;
+        const FLASH: usize = 0x8006;
+        match code {
+            FLASH if unsafe { GetForegroundWindow() }.0 as isize != win => {
+                self.flash.insert(win);
+            }
+            DESTROYED | ACTIVATED | RUDE_ACTIVATED => {
+                self.flash.remove(&win);
+            }
+            CREATED => {}
+            _ => return,
+        }
+        if !self.asleep {
+            self.refresh();
+        }
+    }
+
     fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if msg == shell_msg() {
+            self.shell_event(wp.0, lp.0);
+            return Some(LRESULT(0));
+        }
         match msg {
             WM_MOUSEACTIVATE => return Some(LRESULT(MA_NOACTIVATE as isize)),
             WM_MOUSEMOVE => {
@@ -1595,18 +1855,27 @@ impl Dock {
                     }
                 }
                 self.dirty = true;
+                if !self.want_shown {
+                    self.decide_shown();
+                }
             }
             WM_MOUSELEAVE => {
-                self.tracking = false;
-                self.mouse = None;
-                self.hover_item = None;
-                self.down = None;
-                crate::dockpop::request_anim();
-                self.dragging = None;
+                self.clear_mouse();
                 unsafe {
                     let _ = SetTimer(self.hwnd, T_THUMB, 350, None);
                 }
+            }
+            WM_MOUSEWHEEL if self.o.wheel => self.wheel(((wp.0 >> 16) & 0xffff) as i16 as i32),
+            WM_MBUTTONUP => {
+                if let Some(it) = self.item_at(self.pt(lp)).and_then(|i| self.items.get(i)) {
+                    launch(&it.path, None);
+                }
+            }
+            WM_CAPTURECHANGED => {
+                self.down = None;
+                self.dragging = None;
                 self.dirty = true;
+                crate::dockpop::request_anim();
             }
             WM_LBUTTONDOWN => {
                 let p = self.pt(lp);
@@ -1651,17 +1920,6 @@ impl Dock {
                 }
                 self.refresh();
             }
-            WM_RBUTTONUP => {
-                let p = self.pt(lp);
-                self.close_thumb();
-                if crate::gfx::contains(self.start_r, p) {
-                    crate::quick2::keys(&[VK_LWIN, VIRTUAL_KEY(0x58)]);
-                } else if let Some(i) = self.item_at(p) {
-                    self.item_menu(i);
-                } else {
-                    self.dock_menu();
-                }
-            }
             WM_TIMER => match wp.0 {
                 T_POLL => {
                     let (mon, _) = self.monitor();
@@ -1697,6 +1955,8 @@ impl Dock {
                             }
                         }
                     }
+                    self.follow_mouse();
+                    self.sync_mouse();
                     self.decide_shown();
                     self.refresh();
                 }

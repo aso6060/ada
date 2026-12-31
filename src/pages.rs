@@ -993,7 +993,7 @@ impl App {
         self.end_scroll(SC_TASKS, lr, count as f32 * step);
     }
 
-    fn add_agenda(&mut self, t: &str) {
+    pub fn add_agenda(&mut self, t: &str) {
         if let Some((d, rest)) = parse_day(t, Local::now().date_naive()) {
             if !rest.trim().is_empty() {
                 self.tasks.add(&rest, d);

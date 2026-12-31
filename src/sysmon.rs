@@ -64,7 +64,29 @@ fn net_bytes() -> (u64, u64) {
     }
 }
 
+/// Bağlantı türü (0 yok, 1 kablosuz, 2 kablolu). Windows değişikliği bildirir; arada son yanıt verilir.
 pub fn net_kind() -> u8 {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8};
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    static MOVED: AtomicBool = AtomicBool::new(true);
+    static KIND: AtomicU8 = AtomicU8::new(0);
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "system" fn moved(_: *const core::ffi::c_void, _: *const MIB_IPINTERFACE_ROW, _: MIB_NOTIFICATION_TYPE) {
+        MOVED.store(true, Ordering::Release);
+    }
+    static HEARS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let hears = *HEARS.get_or_init(|| unsafe {
+        let mut h = windows::Win32::Foundation::HANDLE::default();
+        NotifyIpInterfaceChange(windows::Win32::Networking::WinSock::AF_UNSPEC, Some(moved), None, false, &mut h).is_ok()
+    });
+    let n = CALLS.fetch_add(1, Ordering::Relaxed);
+    if !hears || MOVED.swap(false, Ordering::AcqRel) || n.is_multiple_of(15) {
+        KIND.store(read_net_kind(), Ordering::Relaxed);
+    }
+    KIND.load(Ordering::Relaxed)
+}
+
+fn read_net_kind() -> u8 {
     use windows::Win32::NetworkManagement::IpHelper::*;
     unsafe {
         let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
@@ -360,7 +382,12 @@ pub fn run(shared: Arc<Shared>) {
             notify();
         }
         tick += 1;
-        std::thread::sleep(Duration::from_millis(1000));
+        // Kimse bakmıyorken seyrek ölç; sayfa açılınca en geç çeyrek saniyede hızlanır.
+        let mut left = if detail { 1000 } else { 2000 };
+        while left > 0 && (detail || !shared.sys_detail.load(Ordering::Relaxed)) {
+            std::thread::sleep(Duration::from_millis(250));
+            left -= 250;
+        }
     }
 }
 

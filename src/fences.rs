@@ -30,8 +30,10 @@ const WM_FENCE_RESTORE: u32 = WM_APP + 62;
 pub const WM_FENCE_MARQUEE: u32 = WM_APP + 63;
 pub const WM_FENCE_KEY: u32 = WM_APP + 64;
 const WM_FENCE_TRASHED: u32 = WM_APP + 65;
+const WM_FENCE_ADD_EXT: u32 = WM_APP + 66;
 pub static MARQUEE_SEL: AtomicBool = AtomicBool::new(false);
 static TRASHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static ADDED_EXT: Mutex<Vec<(u32, Vec<String>)>> = Mutex::new(Vec::new());
 pub static MARQUEE_RECT: Mutex<RECT> = Mutex::new(RECT { left: 0, top: 0, right: 0, bottom: 0 });
 
 pub fn msg_hwnd() -> Option<HWND> {
@@ -337,6 +339,11 @@ pub fn shutdown() {
             }
         }
     });
+}
+
+/// Bekçi süreci için: simgeleri Ada'nın gizleyip gizlemediğine bakmadan gösterir.
+pub fn show_win_icons() {
+    set_win_icons(true);
 }
 
 pub fn emergency_restore() {
@@ -715,6 +722,26 @@ extern "system" fn msg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 let _ = SetTimer(h, T_BIN_ICON, 300, None);
                 LRESULT(0)
             }
+            WM_FENCE_ADD_EXT => {
+                let batches = std::mem::take(&mut *ADDED_EXT.lock().unwrap());
+                with_mgr(|m| {
+                    let mut any = false;
+                    for (fid, paths) in batches {
+                        if let Some(idx) = m.fences.iter().position(|f| f.cfg.id == fid) {
+                            for p in paths {
+                                if !m.fences.iter().any(|f| f.cfg.items.iter().any(|k| k.eq_ignore_ascii_case(&p))) {
+                                    m.fences[idx].cfg.items.push(p);
+                                    any = true;
+                                }
+                            }
+                        }
+                    }
+                    if any {
+                        m.changed();
+                    }
+                });
+                LRESULT(0)
+            }
             WM_DISPLAYCHANGE => {
                 let _ = SetTimer(h, T_REBUILD, 800, None);
                 LRESULT(0)
@@ -742,6 +769,20 @@ extern "system" fn msg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             _ => DefWindowProcW(h, msg, wp, lp),
         }
     }
+}
+
+pub fn recover() {
+    M.with(|m| {
+        let Ok(mut m) = m.try_borrow_mut() else { return };
+        let Some(mg) = m.as_mut() else { return };
+        let o = mg.o;
+        for f in &mut mg.fences {
+            if f.gfx.recover() {
+                f.bmps.clear();
+                f.draw(&o);
+            }
+        }
+    });
 }
 
 fn with_mgr(f: impl FnOnce(&mut Mgr)) {
@@ -1422,6 +1463,29 @@ fn show_menu(h: HWND, item: Option<usize>, pt: POINT) {
                 return;
             }
             with_mgr(|m| m.mark_target(info.fence_id));
+            let ddirs = desktop_dirs();
+            let dir_pb = info
+                .keys
+                .first()
+                .filter(|k| !k.starts_with("::"))
+                .and_then(|k| Path::new(k).parent().map(Path::to_path_buf))
+                .or_else(user_desktop_dir);
+            let ext_watch = dir_pb.as_ref().and_then(|d| {
+                let on_desk = ddirs.iter().any(|dd| dd.as_os_str().eq_ignore_ascii_case(d.as_os_str()));
+                if on_desk {
+                    return None;
+                }
+                let before: HashSet<String> = std::fs::read_dir(d)
+                    .ok()?
+                    .flatten()
+                    .map(|e| e.path().to_string_lossy().to_lowercase())
+                    .collect();
+                Some((d.clone(), before, info.fence_id))
+            });
+            let dir_w = dir_pb.as_ref().map(|d| HSTRING::from(d.as_os_str()));
+            let dir_a = dir_pb
+                .as_ref()
+                .and_then(|d| std::ffi::CString::new(d.to_string_lossy().as_bytes()).ok());
             unsafe {
                 let mut mask = SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE;
                 if shift {
@@ -1436,12 +1500,50 @@ fn show_menu(h: HWND, item: Option<usize>, pt: POINT) {
                     hwnd: h,
                     lpVerb: PCSTR(offset as *const u8),
                     lpVerbW: PCWSTR(offset as *const u16),
+                    lpDirectory: dir_a.as_ref().map_or(PCSTR::null(), |s| PCSTR(s.as_ptr() as *const u8)),
+                    lpDirectoryW: dir_w.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
                     nShow: SW_SHOWNORMAL.0,
                     ptInvoke: pt,
                     ..Default::default()
                 };
                 let _ = AllowSetForegroundWindow(u32::MAX);
                 let _ = cm.InvokeCommand(&cmi as *const _ as *const CMINVOKECOMMANDINFO);
+            }
+            if let Some((dir, mut seen, fid)) = ext_watch {
+                std::thread::spawn(move || unsafe {
+                    let Ok(nh) = FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME) else {
+                        return;
+                    };
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_secs(120) {
+                        let rem = Duration::from_secs(120).saturating_sub(start.elapsed()).as_millis().min(15_000) as u32;
+                        let r = WaitForSingleObject(nh, rem);
+                        if r != WAIT_OBJECT_0 {
+                            continue;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                        let _ = FindNextChangeNotification(nh);
+                        let mut added = Vec::new();
+                        if let Ok(rd) = std::fs::read_dir(&dir) {
+                            for e in rd.flatten() {
+                                let p = e.path();
+                                let low = p.to_string_lossy().to_lowercase();
+                                if seen.contains(&low) || low.ends_with(".tmp") || low.ends_with(".part") || low.ends_with(".crdownload") {
+                                    continue;
+                                }
+                                seen.insert(low);
+                                added.push(p.to_string_lossy().into_owned());
+                            }
+                        }
+                        if !added.is_empty() {
+                            ADDED_EXT.lock().unwrap().push((fid, added));
+                            if let Some(mh) = msg_hwnd() {
+                                let _ = PostMessageW(mh, WM_FENCE_ADD_EXT, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                    }
+                    let _ = FindCloseChangeNotification(nh);
+                });
             }
             let touched_bin = verb == "empty" || verb == "delete" || info.keys.iter().any(|k| k == RECYCLE);
             if let Some(mh) = msg_hwnd() {
@@ -1627,7 +1729,7 @@ impl Mgr {
 
     fn active_target_idx(&mut self) -> Option<usize> {
         let (id, at) = self.recent_target?;
-        if at.elapsed() > Duration::from_secs(12) {
+        if at.elapsed() > Duration::from_secs(180) {
             self.recent_target = None;
             return None;
         }
@@ -2147,8 +2249,61 @@ impl Mgr {
     }
 
     fn drop_into(&mut self, i: usize, paths: Vec<String>, at: usize) {
+        let ddirs = desktop_dirs();
+        let mut local = Vec::new();
+        let mut external = Vec::new();
+        for p in paths {
+            let on_desk = p.starts_with("::")
+                || Path::new(&p)
+                    .parent()
+                    .is_some_and(|par| ddirs.iter().any(|d| d.as_os_str().eq_ignore_ascii_case(par.as_os_str())));
+            if on_desk {
+                local.push(p);
+            } else {
+                external.push(p);
+            }
+        }
+        if !external.is_empty() {
+            let fid = self.fences[i].cfg.id;
+            self.mark_target(fid);
+            if let Some(dest) = user_desktop_dir() {
+                let dest_str = dest.to_string_lossy().into_owned();
+                shell_thread(move || {
+                    let mut from: Vec<u16> = Vec::new();
+                    for p in &external {
+                        from.extend(p.encode_utf16());
+                        from.push(0);
+                    }
+                    from.push(0);
+                    let mut to: Vec<u16> = dest_str.encode_utf16().collect();
+                    to.push(0);
+                    to.push(0);
+                    let mut op = SHFILEOPSTRUCTW {
+                        wFunc: FO_MOVE,
+                        pFrom: PCWSTR(from.as_ptr()),
+                        pTo: PCWSTR(to.as_ptr()),
+                        fFlags: (FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION).0 as u16,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        let _ = SHFileOperationW(&mut op);
+                    }
+                    if let Some(mh) = msg_hwnd() {
+                        unsafe {
+                            let _ = PostMessageW(mh, WM_FENCE_SCAN, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                });
+            }
+        }
+        if local.is_empty() {
+            self.fences[i].drop_at = None;
+            self.fences[i].hover = None;
+            self.changed();
+            return;
+        }
         let mut at = at.min(self.fences[i].cfg.items.len());
-        for p in &paths {
+        for p in &local {
             if let Some(pos) = self.fences[i].cfg.items.iter().position(|k| k == p) {
                 if pos < at {
                     at -= 1;
@@ -2159,13 +2314,13 @@ impl Mgr {
                 f.sel.retain(|k| k != p);
             }
         }
-        for (n, p) in paths.iter().enumerate() {
+        for (n, p) in local.iter().enumerate() {
             let pos = (at + n).min(self.fences[i].cfg.items.len());
             self.fences[i].cfg.items.insert(pos, p.clone());
         }
         self.fences[i].drop_at = None;
         self.fences[i].hover = None;
-        self.fences[i].sel = paths;
+        self.fences[i].sel = local;
         self.changed();
     }
 
@@ -2705,9 +2860,11 @@ impl Fence {
     }
 
     fn destroy(self) {
-        crate::dnd::unregister(self.hwnd);
+        let h = self.hwnd;
+        crate::dnd::unregister(h);
+        drop(self);
         unsafe {
-            let _ = DestroyWindow(self.hwnd);
+            let _ = DestroyWindow(h);
         }
     }
 

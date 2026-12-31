@@ -96,7 +96,10 @@ impl App {
             size: self.cfg.dock_size.clamp(55, 130) as f32 / 100.0,
             glass: th.glass,
             ink: th.ink,
+            wheel: self.cfg.dock_wheel,
+            follow: self.cfg.dock_follow,
         };
+        crate::panel::configure(self.cfg.alt_tab, self.cfg.win_v, crate::panel::Style { glass: th.glass, ink: th.ink, accent: th.accent, dark: th.t.dark });
         crate::dock::sync(&self.shared, self.cfg.dock_on, o, self.cfg.dock_pins.clone());
         self.sync_fences();
     }
@@ -207,11 +210,65 @@ impl App {
                 if !(self.expanded && self.tab == Tab::Notices) {
                     let body = if n.body.is_empty() { n.title.clone() } else { format!("{} · {}", n.title, n.body) };
                     self.flash_notice(&n.app, &body);
+                    if self.peek.is_some() {
+                        // Tıklayınca: giriş kodu varsa kopyalar, yoksa uygulamayı açar.
+                        self.peek_action = Some(match crate::search::code_in(&format!("{} {}", n.title, n.body)) {
+                            Some(c) => {
+                                if let Some(p) = self.peek.as_mut() {
+                                    p.0 = format!("{}: {c} · {}", n.app, crate::i18n::trs("kopyalamak için tıkla"));
+                                }
+                                format!("kopya:{c}")
+                            }
+                            None => format!("shell:AppsFolder\\{}", n.aumid),
+                        });
+                    }
                 } else {
                     self.mark_notices_seen();
                 }
             }
         }
+    }
+
+    /// Arama kutusundan gelen "ada:" komutları.
+    pub fn run_command(&mut self, c: &str) {
+        let Some(c) = c.strip_prefix("ada:") else { return };
+        let (name, arg) = c.split_once(':').unwrap_or((c, ""));
+        match name {
+            "sayac" => {
+                let secs: f64 = arg.parse().unwrap_or(0.0);
+                if secs < 1.0 {
+                    return;
+                }
+                let i = match self.cds.iter().position(|c| !c.running()) {
+                    Some(i) => i,
+                    None => {
+                        let id = self.cds.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+                        self.cds.push(crate::stores::Countdown::with_secs(id, secs));
+                        self.cds.len() - 1
+                    }
+                };
+                self.cds[i].start(secs);
+                self.flash(&format!("Zamanlayıcı · {}", crate::stores::fmt_clock(secs, false)), '\u{E916}');
+            }
+            "ekle" => self.add_agenda(arg),
+            "kilit" => crate::platform::lock(),
+            "uyanik" => {
+                crate::platform::stay_awake(arg.parse().ok());
+                self.flash("Bir saat uyanık kalacak", '\u{E708}');
+            }
+            "temizlik" | "pano" => {
+                self.user_hidden = false;
+                self.apply_visibility();
+                self.set_tab(if name == "pano" { Tab::Clip } else { Tab::Device });
+                if name == "temizlik" {
+                    self.device_sub = 6;
+                }
+                self.set_expanded(true);
+                self.pinned = true;
+            }
+            _ => {}
+        }
+        self.dirty = true;
     }
 
     fn flash_notice(&mut self, app: &str, body: &str) {
@@ -309,12 +366,30 @@ impl App {
                 2 => crate::preview::nav(-1),
                 _ => crate::preview::nav(1),
             },
+            crate::panel::WM_APP_PANEL => {
+                use crate::panel::Out;
+                match crate::panel::handle(wp.0, lp.0) {
+                    Out::None => return,
+                    Out::OpenClip => crate::panel::open_clip(self.clips.items.clone()),
+                    Out::Paste(id) => {
+                        self.clips.copy(id);
+                        crate::panel::paste();
+                    }
+                    Out::Delete(id) => {
+                        self.clips.delete(id);
+                        crate::panel::set_clips(self.clips.items.clone());
+                    }
+                    Out::Pin(id) => {
+                        self.clips.toggle_pin(id);
+                        crate::panel::set_clips(self.clips.items.clone());
+                    }
+                }
+            }
             crate::dock::WM_APP_DOCKKEY => crate::dock::hotkey(wp.0),
             crate::dock::WM_APP_DOCKSAVE => {
                 self.cfg.dock_pins = crate::dock::PINS.lock().unwrap().clone();
                 self.save_cfg();
             }
-            crate::dockpop::WM_APP_VSYNC => crate::dockpop::on_vsync(),
             crate::dockpop::WM_APP_DOCKCMD => match wp.0 {
                 0 => {
                     let _ = self.quick_tx.send(crate::platform::QuickCmd::Refresh);
@@ -339,11 +414,17 @@ impl App {
                     let _ = self.quick_tx.send(crate::platform::QuickCmd::Brightness(v));
                     self.shared.quick.lock().unwrap().brightness = Some(v);
                 }
+                9 => {
+                    let q = std::mem::take(&mut *crate::search::QUEUE.lock().unwrap());
+                    for c in q {
+                        self.run_command(&c);
+                    }
+                }
                 _ => {
                     self.user_hidden = false;
                     self.apply_visibility();
                     self.set_tab(Tab::Device);
-                    self.device_sub = lp.0.clamp(0, 5) as u8;
+                    self.device_sub = lp.0.clamp(0, 6) as u8;
                     self.set_expanded(true);
                     self.pinned = true;
                 }
@@ -813,8 +894,8 @@ impl App {
     }
 
     pub fn page_device_sub(&mut self, c: Rect) {
-        let titles = ["", "Wi-Fi ağları", "Bluetooth cihazları", "Erişilebilirlik", "Ekran yansıtma", "Sürücüler"];
-        let sub = (self.device_sub as usize).min(5);
+        let titles = ["", "Wi-Fi ağları", "Bluetooth cihazları", "Erişilebilirlik", "Ekran yansıtma", "Sürücüler", "Temizlik"];
+        let sub = (self.device_sub as usize).min(6);
         if self.sub_header(c, titles[sub]) {
             return;
         }
@@ -824,7 +905,13 @@ impl App {
             2 => self.sub_bt(c, body),
             3 => self.sub_a11y(body),
             4 => self.sub_cast(body),
-            _ => self.sub_drives(body),
+            6 => self.sub_clean(body),
+            _ => {
+                if self.button_icon(rect(c.right - 110.0, c.top, 110.0, 30.0), Some('\u{EA99}'), "Temizlik", Btn::Ghost) {
+                    self.device_sub = 6;
+                }
+                self.sub_drives(body)
+            }
         }
     }
 
@@ -1012,6 +1099,45 @@ impl App {
         }
     }
 
+    fn sub_clean(&mut self, body: Rect) {
+        let th = self.th;
+        let st = crate::clean::state();
+        if !st.scanned && !st.busy {
+            crate::clean::scan();
+        }
+        let w = body.right - body.left;
+        let foot = body.bottom - 40.0;
+        let list = rect(body.left, body.top, w, foot - body.top - 6.0);
+        let off = self.begin_scroll(SC_DEVSUB, list);
+        const RH: f32 = 46.0;
+        for (i, (name, note)) in crate::clean::GROUPS.iter().enumerate() {
+            let r = rect(list.left, list.top + i as f32 * (RH + 6.0) - off, w - 8.0, RH);
+            let label = format!("{}  ·  {}", crate::i18n::tr(name), if st.scanned { fmt_size(st.sizes[i]) } else { "…".into() });
+            if self.toggle_row(r, &label, note, self.clean_pick[i]) {
+                self.clean_pick[i] = !self.clean_pick[i];
+                self.clean_armed = None;
+            }
+        }
+        self.end_scroll(SC_DEVSUB, list, crate::clean::GROUPS.len() as f32 * (RH + 6.0));
+        let total: u64 = st.sizes.iter().zip(self.clean_pick).filter(|x| x.1).map(|x| x.0).sum();
+        let status = match (st.busy, st.freed) {
+            (true, _) => "Hesaplanıyor…".to_string(),
+            (_, Some(f)) => format!("{} {}", fmt_size(f), crate::i18n::tr("boşaltıldı")),
+            _ => String::new(),
+        };
+        self.gfx.text(&status, rect(body.left + 4.0, foot, w - 230.0, 34.0), 12.0, 600, th.muted(1.0), Align::Left);
+        let armed = self.clean_armed.is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+        let label = if armed { "Emin misin? Tekrar bas".to_string() } else { format!("{} · {}", crate::i18n::tr("Temizle"), fmt_size(total)) };
+        if !st.busy && total > 0 && self.button(rect(body.right - 216.0, foot, 208.0, 34.0), &label, if armed { Btn::Accent } else { Btn::Normal }) {
+            if armed {
+                self.clean_armed = None;
+                crate::clean::run(self.clean_pick);
+            } else {
+                self.clean_armed = Some(Instant::now());
+            }
+        }
+    }
+
     fn sub_drives(&mut self, body: Rect) {
         let th = self.th;
         if self.drives.0.map(|t| t.elapsed() > Duration::from_secs(5)).unwrap_or(true) {
@@ -1045,7 +1171,7 @@ impl App {
         let th = self.th;
         let w = r.right - r.left;
         let mut y = r.top;
-        let before = (self.cfg.dock_on, self.cfg.dock_pos, self.cfg.dock_float, self.cfg.dock_autohide, self.cfg.dock_hide_taskbar, self.cfg.dock_clock, self.cfg.dock_opacity, self.cfg.dock_size);
+        let before = (self.cfg.dock_on, self.cfg.dock_pos, self.cfg.dock_float, self.cfg.dock_autohide, self.cfg.dock_hide_taskbar, self.cfg.dock_clock, self.cfg.dock_opacity, self.cfg.dock_size, self.cfg.dock_wheel, self.cfg.dock_follow);
         self.gfx.text_wrap(
             "Dock, Windows görev çubuğunun yerine geçer: sabitlenmiş ve açık uygulamalar, canlı önizleme, Win+1…9. Ada kapanırsa ya da çökerse görev çubuğu geri gelir.",
             rect(r.left + 2.0, y, w - 4.0, 40.0),
@@ -1100,6 +1226,8 @@ impl App {
                 &[
                     ("Windows görev çubuğunu gizle", "Dock açıkken Windows görev çubuğunu gizler; Ada kapanınca geri gelir.", |c| &mut c.dock_hide_taskbar),
                     ("Saat ve durum", "Sağ altta saat, ağ, ses, pil ve bildirim simgelerini gösterir.", |c| &mut c.dock_clock),
+                    ("Tekerlekle uygulama sesi", "Dock'ta bir simgenin üstünde tekerleği çevirince yalnız o uygulamanın sesi değişir.", |c| &mut c.dock_wheel),
+                    ("Dock fareyi izlesin", "Birden fazla monitörde dock, imlecin olduğu ekrana geçer.", |c| &mut c.dock_follow),
                 ],
             );
             y += 6.0;
@@ -1113,7 +1241,7 @@ impl App {
             );
             y += 46.0;
         }
-        let after = (self.cfg.dock_on, self.cfg.dock_pos, self.cfg.dock_float, self.cfg.dock_autohide, self.cfg.dock_hide_taskbar, self.cfg.dock_clock, self.cfg.dock_opacity, self.cfg.dock_size);
+        let after = (self.cfg.dock_on, self.cfg.dock_pos, self.cfg.dock_float, self.cfg.dock_autohide, self.cfg.dock_hide_taskbar, self.cfg.dock_clock, self.cfg.dock_opacity, self.cfg.dock_size, self.cfg.dock_wheel, self.cfg.dock_follow);
         if before != after {
             self.save_cfg();
             self.sync_dock();
@@ -1279,6 +1407,22 @@ impl App {
             self.save_cfg();
         }
         y += 42.0;
+        self.section(r.left, y, w, "KLAVYE PANELLERİ");
+        y += 24.0;
+        let before = (self.cfg.alt_tab, self.cfg.win_v);
+        y += self.toggles(
+            r,
+            y,
+            &[
+                ("Alt+Tab'ı Ada göstersin", "Canlı önizlemeler; yazınca süzer, 1–9 ile gider, Del ile kapatır.", |c| &mut c.alt_tab),
+                ("Win+V'yi Ada göstersin", "Kopyaladıklarını listeler, seçileni yazdığın yere yapıştırır.", |c| &mut c.win_v),
+            ],
+        );
+        y += 6.0;
+        if before != (self.cfg.alt_tab, self.cfg.win_v) {
+            self.save_cfg();
+            self.sync_dock();
+        }
         self.section(r.left, y, w, &format!("GÜNCELLEME · SÜRÜM {}", crate::updater::VERSION));
         y += 24.0;
         let f = rect(r.left, y, w - 130.0, 34.0);

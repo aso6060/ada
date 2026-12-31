@@ -53,7 +53,7 @@ impl Lyrics {
 }
 
 fn fetch_lyrics(title: &str, artist: &str, duration: f64) -> Option<Lyrics> {
-    let mut req = ureq::get("https://lrclib.net/api/get")
+    let mut req = crate::net::get("https://lrclib.net/api/get")
         .set("User-Agent", "Ada/1.0 (masaustu dinamik ada)")
         .query("track_name", title)
         .query("artist_name", artist)
@@ -64,7 +64,7 @@ fn fetch_lyrics(title: &str, artist: &str, duration: f64) -> Option<Lyrics> {
     let v: serde_json::Value = match req.call() {
         Ok(r) => r.into_json().ok()?,
         Err(_) => {
-            let arr: serde_json::Value = ureq::get("https://lrclib.net/api/search")
+            let arr: serde_json::Value = crate::net::get("https://lrclib.net/api/search")
                 .set("User-Agent", "Ada/1.0 (masaustu dinamik ada)")
                 .query("track_name", title)
                 .query("artist_name", artist)

@@ -38,7 +38,7 @@ fn dir(sub: &str) -> PathBuf {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(25)).user_agent("Ada/0.1").build()
+    crate::net::agent_with(std::time::Duration::from_secs(25), "Ada/0.1")
 }
 
 fn screen() -> (u32, u32) {

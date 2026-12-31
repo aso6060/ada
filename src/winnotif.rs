@@ -100,21 +100,15 @@ fn read(cache: &mut HashMap<String, String>) -> Result<Vec<WinNote>, String> {
             let _ = std::fs::remove_file(&d);
         }
     }
-    let conn = rusqlite::Connection::open(&dst).map_err(|e| e.to_string())?;
-    let mut st = conn
-        .prepare(
-            "SELECT n.Id, h.PrimaryId, n.Payload, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
-             WHERE n.Type = 'toast' ORDER BY n.ArrivalTime DESC LIMIT 80",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = st
-        .query_map([], |r| {
-            let payload: Vec<u8> = r.get::<_, Vec<u8>>(2).or_else(|_| r.get::<_, String>(2).map(|s| s.into_bytes()))?;
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, payload, r.get::<_, i64>(3).unwrap_or(0)))
-        })
-        .map_err(|e| e.to_string())?;
+    let mut rows: Vec<(i64, String, Vec<u8>, i64)> = Vec::new();
+    crate::sqlite::query(
+        &dst,
+        "SELECT n.Id, h.PrimaryId, n.Payload, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
+         WHERE n.Type = 'toast' ORDER BY n.ArrivalTime DESC LIMIT 80",
+        |r| rows.push((r.int(0), r.text(1), r.bytes(2), r.int(3))),
+    )?;
     let mut out = Vec::new();
-    for (id, aumid, payload, at) in rows.flatten() {
+    for (id, aumid, payload, at) in rows {
         let xml = String::from_utf8_lossy(&payload);
         let t = texts(&xml);
         if t.is_empty() {
@@ -169,10 +163,22 @@ pub fn run(shared: Arc<Shared>) {
             }
             crate::notify();
         }
-        std::thread::sleep(Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(1500));
     }
 }
 
 pub fn open_app(aumid: &str) {
     crate::platform::open(&format!("shell:AppsFolder\\{aumid}"));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn gercek_veritabani_okunur() {
+        // Bildirim geçmişi hiç olmayan makinede dosya bulunmaz.
+        if super::db_path().is_some_and(|p| p.exists()) {
+            let v = super::read(&mut Default::default()).unwrap();
+            println!("bildirim sayisi: {}", v.len());
+        }
+    }
 }

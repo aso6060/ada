@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_APP_BRIGHT: u32 = WM_APP + 11;
@@ -44,14 +45,63 @@ unsafe fn subkeys(key: HKEY, path: &str) -> Vec<String> {
     out
 }
 
+/// Kayıt defterindeki bir dalın değişip değişmediğini, dalı okumadan söyler.
+struct RegWatch {
+    key: HKEY,
+    ev: HANDLE,
+}
+
+impl RegWatch {
+    fn new(path: &str) -> Option<Self> {
+        unsafe {
+            let mut key = HKEY::default();
+            RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), 0, KEY_NOTIFY, &mut key).ok().ok()?;
+            let Ok(ev) = CreateEventW(None, false, false, None) else {
+                let _ = RegCloseKey(key);
+                return None;
+            };
+            let w = Self { key, ev };
+            w.arm().then_some(w)
+        }
+    }
+    fn arm(&self) -> bool {
+        unsafe { RegNotifyChangeKeyValue(self.key, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, self.ev, true).is_ok() }
+    }
+    /// Kurulamazsa hep `true` der; o zaman eskisi gibi her seferinde okunur.
+    fn changed(&self) -> bool {
+        unsafe { WaitForSingleObject(self.ev, 0) != WAIT_TIMEOUT && (self.arm() || SetEvent(self.ev).is_ok()) }
+    }
+}
+
+impl Drop for RegWatch {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.key);
+            let _ = CloseHandle(self.ev);
+        }
+    }
+}
+
+/// Bilgisayarın açılış anı (FILETIME).
+fn boot_time() -> u64 {
+    unsafe {
+        let t = windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime();
+        (((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64).saturating_sub(windows::Win32::System::SystemInformation::GetTickCount64() * 10_000)
+    }
+}
+
+const STORE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore";
+
 fn in_use(cap: &str) -> Vec<String> {
-    let base = format!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{cap}");
+    let base = format!("{STORE}\\{cap}");
+    // Kullanım sürerken elektrik kesilirse bitişi hiç yazılmaz; açılıştan eski kayıt sayılmaz.
+    let boot = boot_time();
     let mut out = Vec::new();
     unsafe {
         let mut check = |path: String, name: String| {
             let start = reg_qword(HKEY_CURRENT_USER, &path, "LastUsedTimeStart");
             let stop = reg_qword(HKEY_CURRENT_USER, &path, "LastUsedTimeStop");
-            if start != 0 && stop == 0 && !out.contains(&name) {
+            if start > boot && stop == 0 && !out.contains(&name) {
                 out.push(name);
             }
         };
@@ -166,11 +216,17 @@ pub fn downloads_dir() -> Option<std::path::PathBuf> {
 pub fn run(shared: Arc<Shared>) {
     let dl_dir = downloads_dir();
     let mut tracks: HashMap<String, DlTrack> = HashMap::new();
+    let mut dl_stamp = None;
     let mut tick = 0u64;
+    let watch = ["microphone", "webcam"].map(|c| RegWatch::new(&format!("{STORE}\\{c}")));
     loop {
         let mut jobs = Vec::new();
         let mut seen = Vec::new();
-        if let Some(d) = &dl_dir {
+        // Klasör binlerce dosya olabilir; içi yalnız bir şey değişince ya da indirme sürerken okunur.
+        let stamp = dl_dir.as_ref().and_then(|d| std::fs::metadata(d).ok()?.modified().ok());
+        let changed = stamp != dl_stamp || !tracks.is_empty();
+        dl_stamp = stamp;
+        if let Some(d) = dl_dir.as_ref().filter(|_| changed) {
             if let Ok(rd) = std::fs::read_dir(d) {
                 for e in rd.flatten() {
                     let p = e.path();
@@ -215,7 +271,9 @@ pub fn run(shared: Arc<Shared>) {
                 notify();
             }
         }
-        if tick.is_multiple_of(2) {
+        // Her iki izleyici de sorulur; ilki değişti diye ikincinin haberi kalmasın.
+        let moved = watch.iter().fold(false, |a, w| w.as_ref().is_none_or(|w| w.changed()) | a);
+        if tick == 0 || (moved && (tick.is_multiple_of(2) || watch.iter().all(|w| w.is_some()))) {
             let p = Privacy { mic: in_use("microphone"), cam: in_use("webcam") };
             let mut cur = shared.privacy.lock().unwrap();
             if *cur != p && tick == 0 {

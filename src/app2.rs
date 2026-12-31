@@ -45,6 +45,7 @@ impl App {
                         self.notify_action("Ekran kaydı kaydedildi", "Videoyu açmak için tıkla", '\u{E714}', p);
                     }
                 }
+                AppEvent::Flash(s, i) => self.flash(&s, i),
                 AppEvent::Info(s) => self.notify_user("Ada", &s, '\u{E946}'),
                 AppEvent::Converted(body, path) => self.notify_action("Dönüştürüldü", &format!("{body} · açmak için tıkla"), '\u{E8AB}', path),
             }
@@ -96,6 +97,18 @@ impl App {
                 self.dirty = true;
             }
             self.last_ac = Some(ac);
+        }
+        if platform::awake_expired() {
+            self.flash("Uyanık kalma süresi bitti", '\u{E708}');
+        }
+        // Bir dakika hiçbir şey açık değilse çizim önbellekleri boşaltılır.
+        if self.expanded || crate::dockpop::pop_open() {
+            self.idle_ticks = 0;
+        } else {
+            self.idle_ticks += 1;
+            if self.idle_ticks == 60 {
+                crate::gfx::trim();
+            }
         }
         if self.sleep_at.map(|t| Instant::now() >= t).unwrap_or(false) {
             self.sleep_at = None;

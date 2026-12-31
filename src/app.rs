@@ -359,11 +359,16 @@ pub struct App {
     pub ai_web: Option<usize>,
     pub cal_notified: Vec<String>,
     pub peek_action: Option<String>,
+    pub idle_ticks: u32,
+    pub clean_pick: [bool; 5],
+    pub clean_armed: Option<Instant>,
     pub notch_on: bool,
     pub hidden_app: bool,
     pub web_req: Option<(String, String, Rect)>,
     pub web_timer: bool,
     pub running_apps: (Option<Instant>, Vec<String>),
+    pub tr_last: (String, String, String),
+    pub tr_pick: Option<u8>,
     pub web_start_url: String,
     dpi_burst: (Instant, u32),
     pub shelf: Shelf,
@@ -511,11 +516,16 @@ impl App {
             ai_web: None,
             cal_notified: Vec::new(),
             peek_action: None,
+            idle_ticks: 0,
+            clean_pick: [true, false, true, false, false],
+            clean_armed: None,
             notch_on: false,
             hidden_app: false,
             web_req: None,
             web_timer: false,
             running_apps: (None, Vec::new()),
+            tr_last: Default::default(),
+            tr_pick: None,
             web_start_url: String::new(),
             dpi_burst: (Instant::now(), 0),
             shelf: Shelf::load(),
@@ -571,6 +581,9 @@ impl App {
         app.sync_dock();
         if let Some(v) = crate::updater::on_start() {
             app.notify_user("Ada güncellendi", &format!("Sürüm {v}"), '\u{E895}');
+        }
+        if crate::guard::reopened() {
+            app.notify_user("Ada", "Beklenmedik biçimde kapandı, yeniden açıldı", '\u{E72C}');
         }
         Ok(app)
     }
@@ -676,10 +689,15 @@ impl App {
         crate::dock::shutdown();
         crate::fences::shutdown();
         crate::dnd::unregister(self.hwnd);
-        crate::screentime::save_now(&self.shared);
         if self.cfg.taskbar_saved.is_some() {
             crate::dock::restore_taskbar(self.cfg.taskbar_saved.take());
         }
+        self.save_all();
+    }
+
+    /// Bekleyen her şeyi yazar. Windows kapanırken de çağrılır; süreç hemen ardından sonlandırılır.
+    pub fn save_all(&mut self) {
+        crate::screentime::save_now(&self.shared);
         self.notes.maybe_save(true);
         self.clips.save();
         let mut c = self.cfg.clone();
@@ -1252,16 +1270,23 @@ impl App {
         if self.place_pending {
             self.place_window();
         }
-        if let Err(e) = ended {
-            if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET {
-                if let Ok(g) = Gfx::new(self.hwnd, self.gfx.px_w, self.gfx.px_h, self.gfx.dpi) {
-                    self.gfx = g;
-                    self.art = None;
-                    self.img_cache.clear();
-                    self.dirty = true;
-                }
-            }
+        if ended.is_err() {
+            self.recover_gfx();
         }
+    }
+
+    fn recover_gfx(&mut self) {
+        if self.gfx.recover() {
+            self.art = None;
+            self.img_cache.clear();
+            self.region = (0, 0, 0, 0, 0);
+            self.dirty = true;
+        }
+        crate::dock::recover();
+        crate::dockpop::recover();
+        crate::fences::recover();
+        crate::preview::recover();
+        crate::panel::recover();
     }
 
     fn update_region(&mut self, cx: f32, top: f32, w: f32, h: f32, r: f32, gw: f32, gh: f32) {
@@ -1368,10 +1393,16 @@ impl App {
                     return;
                 }
                 PillMode::Peek if self.peek_action.is_some() => {
-                    if let Some(a) = self.peek_action.take() {
-                        platform::open(&a);
-                    }
                     self.peek = None;
+                    match self.peek_action.take() {
+                        // Giriş kodu pano geçmişine yazılmaz.
+                        Some(a) if a.starts_with("kopya:") => {
+                            crate::clip::set_secret_text(&a[6..]);
+                            self.flash("Kod kopyalandı", '\u{E8C8}');
+                        }
+                        Some(a) => platform::open(&a),
+                        None => {}
+                    }
                     return;
                 }
                 PillMode::Recording => {
@@ -1582,6 +1613,7 @@ impl App {
     }
 
     fn tick(&mut self) {
+        self.recover_gfx();
         self.check_fullscreen();
         self.notes.maybe_save(false);
         self.clips.save();
@@ -1802,6 +1834,16 @@ impl App {
             }
             WM_APP_DATA => {
                 self.drain_events();
+                self.dirty = true;
+            }
+            WM_CAPTURECHANGED => {
+                self.ui.down = false;
+                self.ui.active = None;
+                self.ui.sb_grab = None;
+                if self.drag.take().is_some_and(|d| d.moved) {
+                    self.cfg.pos = Some(self.anchor);
+                    self.save_cfg();
+                }
                 self.dirty = true;
             }
             WM_MOUSEMOVE => {
@@ -2248,7 +2290,7 @@ impl App {
                 }
                 self.dirty = true;
             }
-            crate::dnd::WM_APP_DRAG | crate::dnd::WM_APP_DROP | crate::preview::WM_APP_PREVIEW | crate::dock::WM_APP_DOCKKEY | crate::dock::WM_APP_DOCKSAVE | crate::dockpop::WM_APP_DOCKCMD | crate::dockpop::WM_APP_VSYNC | crate::WM_APP_OPENTAB | crate::WM_APP_QUIT => {
+            crate::dnd::WM_APP_DRAG | crate::dnd::WM_APP_DROP | crate::preview::WM_APP_PREVIEW | crate::dock::WM_APP_DOCKKEY | crate::dock::WM_APP_DOCKSAVE | crate::dockpop::WM_APP_DOCKCMD | crate::panel::WM_APP_PANEL | crate::WM_APP_OPENTAB | crate::WM_APP_QUIT => {
                 self.handle_new(msg, wp, lp);
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {

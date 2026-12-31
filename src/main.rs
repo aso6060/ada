@@ -6,6 +6,7 @@ mod app;
 mod app2;
 mod audio;
 mod capture;
+mod clean;
 mod clip;
 mod config;
 mod convert;
@@ -17,10 +18,13 @@ mod fences;
 mod marquee;
 mod ics;
 mod gfx;
+mod guard;
 mod hooks;
 mod img;
 mod media;
+mod net;
 mod pages;
+mod panel;
 mod pages2;
 mod pages3;
 mod pages4;
@@ -30,12 +34,14 @@ mod quick2;
 mod screentime;
 mod updater;
 mod wallpaper;
+mod winlay;
 mod winnotif;
 mod i18n;
 mod i18n_en;
 mod platform;
 mod scores;
 mod search;
+mod sqlite;
 mod stores;
 mod sysmon;
 mod taskmgr;
@@ -69,6 +75,7 @@ pub enum AppEvent {
     OcrDone(String),
     RecDone(Option<String>),
     Info(String),
+    Flash(String, char),
     Converted(String, String),
 }
 
@@ -124,7 +131,28 @@ thread_local! {
     static APP: RefCell<Option<app::App>> = const { RefCell::new(None) };
 }
 
+static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // App'ten önce işlenmeli: adanın menüsü açıkken App ödünçtedir, mesaj
+    // kaybolursa dock animasyonu bir daha hiç başlamaz.
+    if msg == dockpop::WM_APP_VSYNC {
+        dockpop::on_vsync();
+        return LRESULT(0);
+    }
+    if msg == WM_ENDSESSION && wp.0 != 0 {
+        APP.with(|a| {
+            if let Some(app) = a.try_borrow_mut().ok().as_mut().and_then(|a| a.as_mut()) {
+                app.save_all();
+            }
+        });
+        return LRESULT(0);
+    }
+    // Explorer yeniden başladı: tepsi simgeleri silinmiştir.
+    if msg == *TASKBAR_CREATED.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }) {
+        platform::tray_add(hwnd, WM_APP_TRAY);
+        return LRESULT(0);
+    }
     let r = APP.with(|a| {
         let Ok(mut a) = a.try_borrow_mut() else { return None };
         a.as_mut().and_then(|app| app.handle(msg, wp, lp))
@@ -145,8 +173,8 @@ fn started_at_boot() -> bool {
     std::env::args().any(|a| a == "--autostart") || unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } < 180_000
 }
 
-fn worker(boot: bool, boot_delay: u64, low: bool, f: impl FnOnce() + Send + 'static) {
-    std::thread::spawn(move || {
+fn worker(name: &str, boot: bool, boot_delay: u64, low: bool, f: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
         if low {
             unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
@@ -160,11 +188,14 @@ fn worker(boot: bool, boot_delay: u64, low: bool, f: impl FnOnce() + Send + 'sta
 }
 
 fn main() -> Result<()> {
+    if guard::run_if_guard() {
+        return Ok(());
+    }
     unsafe {
         let updated = std::env::args().any(|a| a == "--updated");
         let mut tries = if updated { 40 } else { 1 };
         let _mutex = loop {
-            let m = CreateMutexW(None, true, w!("Local\\Ada_DinamikAda_Tek"))?;
+            let m = CreateMutexW(None, true, &guard::mutex_name())?;
             if GetLastError() != ERROR_ALREADY_EXISTS {
                 break m;
             }
@@ -180,12 +211,13 @@ fn main() -> Result<()> {
             let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else { return };
             for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let n = e.file_name().to_string_lossy().to_lowercase();
-                if n.starts_with("ada.old") && n.ends_with(".exe") {
+                if (n.starts_with("ada.old") || n == "ada.bozuk.exe") && n.ends_with(".exe") {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
         });
-        std::panic::set_hook(Box::new(|_| {
+        std::panic::set_hook(Box::new(|e| {
+            guard::log(&format!("Hata: {e}").replace('\n', " "));
             let c = config::Config::load();
             dock::restore_taskbar(c.taskbar_saved);
             fences::emergency_restore();
@@ -256,27 +288,27 @@ fn main() -> Result<()> {
         {
             let boot = started_at_boot();
             let s = shared.clone();
-            worker(boot, 0, false, move || media::run(s, rx));
+            worker("media", boot, 0, false, move || media::run(s, rx));
             let s = shared.clone();
-            worker(boot, 0, true, move || screentime::run(s));
+            worker("screentime", boot, 0, true, move || screentime::run(s));
             let s = shared.clone();
-            worker(boot, 8, true, move || sysmon::run(s));
+            worker("sysmon", boot, 8, true, move || sysmon::run(s));
             let s = shared.clone();
-            worker(boot, 10, false, move || extras::run(s));
+            worker("extras", boot, 10, false, move || extras::run(s));
             let s = shared.clone();
-            worker(boot, 15, true, move || weather::run(s));
+            worker("weather", boot, 15, true, move || weather::run(s));
             let s = shared.clone();
-            worker(boot, 20, true, move || scores::run(s));
+            worker("scores", boot, 20, true, move || scores::run(s));
             let s = shared.clone();
-            worker(boot, 25, true, move || ics::run(s));
+            worker("ics", boot, 25, true, move || ics::run(s));
             if cfg.win_notifs {
                 let s = shared.clone();
-                worker(boot, 30, true, move || winnotif::run(s));
+                worker("winnotif", boot, 30, true, move || winnotif::run(s));
             }
             let s = shared.clone();
-            worker(boot, 45, true, move || search::run(s));
+            worker("search", boot, 45, true, move || search::run(s));
             let s = shared.clone();
-            worker(boot, 90, true, move || updater::run(s));
+            worker("updater", boot, 90, true, move || updater::run(s));
         }
         extras::watch_brightness(hwnd.0 as isize);
         let (qtx, qrx) = std::sync::mpsc::channel();
@@ -285,20 +317,20 @@ fn main() -> Result<()> {
             std::thread::spawn(move || platform::quick_worker(s, qrx));
         }
 
+        guard::start();
         let app = app::App::new(hwnd, shared, tx, qtx, cfg)?;
-        let frame_wait = app.gfx.frame_wait;
         APP.with(|a| *a.borrow_mut() = Some(app));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         APP.with(|a| a.borrow_mut().as_mut().unwrap().request());
 
         let mut msg = MSG::default();
-        const AMBIENT: std::time::Duration = std::time::Duration::from_millis(50);
         let mut last_frame = std::time::Instant::now();
         loop {
             let busy = APP.with(|a| a.borrow().as_ref().map(|x| x.needs_frame()).unwrap_or(false));
             let ambient = busy && APP.with(|a| a.borrow().as_ref().map(|x| x.ambient_only()).unwrap_or(false));
             if ambient {
-                let wait = AMBIENT.saturating_sub(last_frame.elapsed());
+                let step = std::time::Duration::from_millis(if platform::calm() { 140 } else { 50 });
+                let wait = step.saturating_sub(last_frame.elapsed());
                 let r = MsgWaitForMultipleObjectsEx(None, wait.as_millis() as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 if r == WAIT_TIMEOUT {
                     last_frame = std::time::Instant::now();
@@ -319,8 +351,10 @@ fn main() -> Result<()> {
                 continue;
             }
             if busy {
-                let r = MsgWaitForMultipleObjectsEx(Some(&[frame_wait]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                if r == WAIT_OBJECT_0 {
+                // Çizim bir kez başarısız olursa nesne bir daha sinyal vermez; süre sınırı adanın donmasını önler.
+                let frame_wait = APP.with(|a| a.borrow().as_ref().map(|x| x.gfx.frame_wait).unwrap_or_default());
+                let r = MsgWaitForMultipleObjectsEx(Some(&[frame_wait]), 250, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if r == WAIT_OBJECT_0 || r == WAIT_TIMEOUT {
                     last_frame = std::time::Instant::now();
                     APP.with(|a| {
                         if let Some(app) = a.borrow_mut().as_mut() {
@@ -348,12 +382,15 @@ fn main() -> Result<()> {
 }
 
 fn shutdown() -> Result<()> {
+    panel::shutdown();
     dock::shutdown();
+    preview::shutdown();
     web::shutdown();
     APP.with(|a| {
         if let Some(mut app) = a.borrow_mut().take() {
             app.cleanup();
         }
     });
+    gfx::shutdown();
     std::process::exit(0);
 }

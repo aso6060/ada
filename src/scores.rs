@@ -288,10 +288,7 @@ fn download_logos(agent: &ureq::Agent, ids: &[String]) -> bool {
 }
 
 pub fn run(shared: Arc<Shared>) {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
-        .user_agent("Ada/0.2")
-        .build();
+    let agent = crate::net::agent_with(Duration::from_secs(10), "Ada/0.2");
     let mut team_ids = fetch_superlig_teams(&agent);
     let mut sb_cache: Vec<((&'static str, chrono::NaiveDate), Vec<Match>)> = Vec::new();
     let mut sched_cache: HashMap<String, Vec<Match>> = HashMap::new();

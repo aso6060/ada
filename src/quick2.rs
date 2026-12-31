@@ -184,7 +184,7 @@ pub fn toggle_night_light() -> bool {
     reg_write(HKEY_CURRENT_USER, NL_KEY, w!("Data"), REG_BINARY, &n)
 }
 
-fn running(exe: &str) -> Option<u32> {
+pub fn running(exe: &str) -> Option<u32> {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;

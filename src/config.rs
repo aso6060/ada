@@ -1,6 +1,7 @@
 use crate::theme::{mix, tone, Th, SWATCHES, THEMES};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -39,6 +40,7 @@ pub struct Config {
     pub temp_f: bool,
     pub weather_place: Option<(String, f64, f64)>,
     pub gemini_key: String,
+    pub translate_from: String,
     pub translate_to: String,
     pub tabs_hidden: Vec<String>,
     pub tabs_order: Vec<String>,
@@ -92,6 +94,10 @@ pub struct Config {
     pub update_repo: String,
     pub auto_update: bool,
     pub lang: u8,
+    pub alt_tab: bool,
+    pub win_v: bool,
+    pub dock_wheel: bool,
+    pub dock_follow: bool,
 }
 
 impl Default for Config {
@@ -131,6 +137,7 @@ impl Default for Config {
             temp_f: false,
             weather_place: None,
             gemini_key: String::new(),
+            translate_from: "tr".into(),
             translate_to: "en".into(),
             tabs_hidden: Vec::new(),
             tabs_order: Vec::new(),
@@ -182,6 +189,10 @@ impl Default for Config {
             update_repo: "aso6060/ada".into(),
             auto_update: true,
             lang: 0,
+            alt_tab: true,
+            win_v: true,
+            dock_wheel: true,
+            dock_follow: false,
         }
     }
 }
@@ -193,20 +204,92 @@ pub fn data_dir() -> PathBuf {
     p
 }
 
+/// Okunamayan ve kopyası da alınamayan dosyalar; üzerlerine yazmadan önce kenara çekilir.
+static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn aside(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".bozuk");
+    PathBuf::from(s)
+}
+
+/// Bozuk dosyada sağlam kalanı alır: listenin okunabilen öğelerini, ayarların okunabilen alanlarını.
+fn salvage<T: for<'de> Deserialize<'de> + Default>(s: &str) -> T {
+    use serde_json::Value;
+    // Metin üzerinden okunur; `from_value` her tür için ikinci bir okuyucu üretip dosyayı 200 KB büyütüyordu.
+    let read = |v: Value| serde_json::from_str::<T>(&v.to_string());
+    let fits = |v: Value| read(v).is_ok();
+    let v = match serde_json::from_str::<Value>(s) {
+        Ok(Value::Array(a)) => Value::Array(a.into_iter().filter(|x| fits(Value::Array(vec![x.clone()]))).collect()),
+        Ok(Value::Object(m)) => Value::Object(m.into_iter().filter(|(k, x)| fits(Value::Object([(k.clone(), x.clone())].into_iter().collect()))).collect()),
+        _ => return T::default(),
+    };
+    read(v).unwrap_or_default()
+}
+
+fn load_from<T: for<'de> Deserialize<'de> + Default>(p: &Path) -> T {
+    let mut tries = 0;
+    let raw = loop {
+        match std::fs::read(p) {
+            Ok(b) => break b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+            // Virüs tarayıcısı ya da yedekleme dosyayı bir an tutmuş olabilir.
+            Err(_) if tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(_) => {
+                UNREAD.lock().unwrap().push(p.to_path_buf());
+                return T::default();
+            }
+        }
+    };
+    let s = String::from_utf8_lossy(&raw);
+    let s = s.trim_start_matches('\u{FEFF}');
+    match serde_json::from_str(s) {
+        Ok(v) => v,
+        Err(_) => {
+            // Bir sonraki kayıt bu dosyanın üstüne yazacak; önce aslı saklanır.
+            if std::fs::copy(p, aside(p)).is_err() {
+                UNREAD.lock().unwrap().push(p.to_path_buf());
+            }
+            salvage(s)
+        }
+    }
+}
+
+/// Önce yan dosyaya, diske indiğinden emin olarak yazar; elektrik kesilse bile eskisi ya da yenisi tam kalır.
+fn save_to(p: &Path, s: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tmp = p.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(s.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    UNREAD.lock().unwrap().retain(|u| u != p || std::fs::rename(p, aside(p)).is_err());
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(&tmp, p) {
+            Err(_) if tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => return r,
+        }
+    }
+}
+
 pub fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
-    std::fs::read_to_string(data_dir().join(name))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_from(&data_dir().join(name))
 }
 
 pub fn save_json<T: Serialize>(name: &str, v: &T) {
-    let dir = data_dir();
     if let Ok(s) = serde_json::to_string(v) {
-        let tmp = dir.join(format!("{name}.tmp"));
-        if std::fs::write(&tmp, s).is_ok() {
-            let _ = std::fs::rename(&tmp, dir.join(name));
-        }
+        let _ = save_to(&data_dir().join(name), &s);
     }
 }
 
@@ -260,5 +343,66 @@ impl Config {
         } else {
             format!("{:.0}°", c)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(n: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ada-kayit-{n}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn bozuk_dosya_saklanir_saglam_kisim_kurtulur() {
+        let d = dir("bozuk");
+        let p = d.join("ayar.json");
+        // Bir alanın türü yanlış: yalnız o alan varsayılana döner.
+        std::fs::write(&p, "\u{FEFF}{\"hover_delay\":777,\"auto_collapse\":\"evet\"}").unwrap();
+        let c: Config = load_from(&p);
+        assert_eq!(c.hover_delay, 777);
+        assert_eq!(c.auto_collapse, Config::default().auto_collapse);
+        save_to(&p, "{}").unwrap();
+        assert!(std::fs::read_to_string(aside(&p)).unwrap().contains("777"));
+
+        let l = d.join("liste.json");
+        std::fs::write(&l, "[1,2,\"üç\",4]").unwrap();
+        assert_eq!(load_from::<Vec<i64>>(&l), [1, 2, 4]);
+
+        // Elektrik kesintisinin bıraktığı sıfırlarla dolu dosya.
+        std::fs::write(&l, [0u8; 64]).unwrap();
+        assert!(load_from::<Vec<i64>>(&l).is_empty());
+        assert_eq!(std::fs::read(aside(&l)).unwrap().len(), 64);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn kilitli_dosyanin_ustune_yazilmaz() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = dir("kilit");
+        let p = d.join("n.json");
+        std::fs::write(&p, "[7]").unwrap();
+        let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        assert!(load_from::<Vec<i64>>(&p).is_empty());
+        drop(hold);
+        save_to(&p, "[8]").unwrap();
+        assert_eq!(std::fs::read_to_string(aside(&p)).unwrap(), "[7]");
+        assert_eq!(load_from::<Vec<i64>>(&p), [8]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn kayit_ana_donguyu_bekletmez() {
+        let d = dir("hiz");
+        let t = std::time::Instant::now();
+        for i in 0..20 {
+            save_to(&d.join("h.json"), &i.to_string().repeat(4000)).unwrap();
+        }
+        println!("kayit basina {:?}", t.elapsed() / 20);
+        assert!(t.elapsed().as_millis() < 20 * 100);
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

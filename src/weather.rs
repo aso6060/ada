@@ -77,11 +77,11 @@ pub fn describe(code: i32, day: bool) -> (&'static str, &'static str) {
 const GUN: [&str; 7] = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
 
 fn get(url: &str) -> Option<Value> {
-    ureq::get(url).set("User-Agent", "Ada/1.0 (masaustu)").timeout(Duration::from_secs(10)).call().ok()?.into_json().ok()
+    crate::net::get(url).set("User-Agent", "Ada/1.0 (masaustu)").timeout(Duration::from_secs(10)).call().ok()?.into_json().ok()
 }
 
 pub fn geocode(name: &str) -> Option<(String, f64, f64)> {
-    let r = ureq::get("https://geocoding-api.open-meteo.com/v1/search")
+    let r = crate::net::get("https://geocoding-api.open-meteo.com/v1/search")
         .query("name", name)
         .query("count", "1")
         .query("language", "tr")
@@ -107,7 +107,7 @@ fn ip_location() -> Option<(String, f64, f64)> {
 }
 
 fn forecast(lat: f64, lon: f64) -> Option<Value> {
-    ureq::get("https://api.open-meteo.com/v1/forecast")
+    crate::net::get("https://api.open-meteo.com/v1/forecast")
         .query("latitude", &lat.to_string())
         .query("longitude", &lon.to_string())
         .query("timezone", "auto")

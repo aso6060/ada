@@ -39,6 +39,22 @@ pub fn tray_rect() -> Option<RECT> {
     S.with(|s| s.try_borrow().ok().and_then(|s| s.as_ref().and_then(|st| st.tray.as_ref().map(|t| t.rect_px))))
 }
 
+/// Dock başka ekrana geçince saat kutusu da geçer.
+pub fn relocate() {
+    hide();
+    S.with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            if let Some(st) = s.as_mut() {
+                let o = st.o;
+                if let Some(t) = st.tray.as_mut() {
+                    t.place(&o);
+                    t.draw(&st.shared, &o, true);
+                }
+            }
+        }
+    });
+}
+
 pub fn set_asleep(on: bool) {
     ASLEEP.store(on, Ordering::Relaxed);
     S.with(|s| {
@@ -52,6 +68,7 @@ pub fn set_asleep(on: bool) {
     });
 }
 const WM_APP_APPS: u32 = WM_APP + 1;
+const WM_APP_ICON: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_APP_VSYNC: u32 = WM_APP + 53;
 static ANIM: AtomicBool = AtomicBool::new(false);
@@ -113,7 +130,8 @@ pub fn on_vsync() {
         }
         busy
     });
-    if !a && !b {
+    let c = crate::panel::anim_tick(dt);
+    if !a && !b && !c {
         ANIM.store(false, Ordering::Release);
         LAST_FRAME.with(|l| l.set(None));
     }
@@ -122,6 +140,10 @@ const T_TICK: usize = 1;
 const T_CARET: usize = 2;
 
 unsafe fn force_foreground(h: HWND) {
+    // Deneme kopyası, çalışan kullanıcının odağını almaz.
+    if std::env::var_os("ADA_KOPYA").is_some() {
+        return;
+    }
     let _ = SetForegroundWindow(h);
     if GetForegroundWindow() != h {
         let fg = GetForegroundWindow();
@@ -195,6 +217,9 @@ static ICON_PX: Mutex<Option<HashMap<String, Option<(u32, u32, Vec<u8>)>>>> = Mu
 enum Act {
     App(String),
     File(String),
+    Url(String),
+    Copy(String),
+    Cmd(String),
     AllApps,
     Back,
     Web,
@@ -237,6 +262,15 @@ struct Tray {
     vol: crate::platform::Volume,
 }
 
+/// Başlat aramasındaki bir satır.
+#[derive(Clone)]
+struct Found {
+    act: Act,
+    name: String,
+    detail: String,
+    icon: std::result::Result<String, char>,
+}
+
 struct Pop {
     hwnd: HWND,
     gfx: Gfx,
@@ -251,6 +285,7 @@ struct Pop {
     down: Option<Act>,
     slider: Option<(Act, Rect)>,
     query: String,
+    found: Option<(String, Vec<Found>)>,
     qall: bool,
     caret_on: bool,
     home: Vec<AppEntry>,
@@ -301,7 +336,7 @@ fn run_hidden(exe: &str, args: &[&str]) {
 
 fn primary() -> (RECT, RECT, f32) {
     unsafe {
-        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mon = crate::dock::home_monitor();
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
         let (mut dx, mut dy) = (96u32, 96u32);
@@ -552,16 +587,50 @@ fn shell_icon(parsing: &str) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-fn icon_px(key: &str) -> Option<(u32, u32, Vec<u8>)> {
-    {
-        let g = ICON_PX.lock().unwrap();
-        if let Some(v) = g.as_ref().and_then(|m| m.get(key)) {
-            return v.clone();
+/// Simge hazırsa verir. Değilse arka planda yüklenir ve `None` döner; yazarken pencere beklemez.
+fn icon_px(key: &str) -> Option<Option<(u32, u32, Vec<u8>)>> {
+    if let Some(v) = ICON_PX.lock().unwrap().as_ref().and_then(|m| m.get(key)) {
+        return Some(v.clone());
+    }
+    let mut q = ICON_Q.lock().unwrap();
+    // En son istenen önce yüklenir: ekranda görünen odur.
+    q.0.retain(|k| k != key);
+    q.0.push(key.to_string());
+    if !std::mem::replace(&mut q.1, true) {
+        std::thread::spawn(icon_worker);
+    }
+    None
+}
+
+static ICON_Q: Mutex<(Vec<String>, bool)> = Mutex::new((Vec::new(), false));
+
+fn icon_worker() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    loop {
+        let key = {
+            let mut q = ICON_Q.lock().unwrap();
+            match q.0.pop() {
+                Some(k) => k,
+                None => {
+                    q.1 = false;
+                    break;
+                }
+            }
+        };
+        if ICON_PX.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&key)) {
+            continue;
+        }
+        let v = shell_icon(&key);
+        ICON_PX.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, v);
+        if let Some(h) = pop_hwnd() {
+            unsafe {
+                let _ = PostMessageW(h, WM_APP_ICON, WPARAM(0), LPARAM(0));
+            }
         }
     }
-    let v = shell_icon(key);
-    ICON_PX.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.to_string(), v.clone());
-    v
+    unsafe { CoUninitialize() };
 }
 
 fn reg_sz(key: windows::Win32::System::Registry::HKEY, name: &str) -> Option<String> {
@@ -720,25 +789,26 @@ fn close_app(pid: u32, force: bool) {
     }
 }
 
-pub fn sync(shared: &Arc<Shared>, on: bool, o: Opts) {
-    S.with(|s| {
-        let mut s = s.borrow_mut();
-        if !on {
-            if let Some(st) = s.take() {
-                if let Some(t) = st.tray {
-                    unsafe {
-                        let _ = DestroyWindow(t.hwnd);
-                    }
-                }
-                if let Some(p) = st.pop {
-                    unsafe {
-                        let _ = DestroyWindow(p.hwnd);
-                    }
-                    POP_HWND.store(0, Ordering::Relaxed);
-                }
-            }
-            return;
+/// Çıkmadan önce çağrılmalı: iş parçacığı kapanırken bırakılan çizim nesneleri süreci çökertiyor.
+pub fn shutdown() {
+    let Some(st) = S.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.take())) else { return };
+    let wins = [st.tray.as_ref().map(|t| t.hwnd), st.pop.as_ref().map(|p| p.hwnd)];
+    drop(st);
+    for h in wins.into_iter().flatten() {
+        unsafe {
+            let _ = DestroyWindow(h);
         }
+    }
+    POP_HWND.store(0, Ordering::Relaxed);
+}
+
+pub fn sync(shared: &Arc<Shared>, on: bool, o: Opts) {
+    if !on {
+        shutdown();
+        return;
+    }
+    S.with(|s| {
+        let Ok(mut s) = s.try_borrow_mut() else { return };
         let st = s.get_or_insert_with(|| State { shared: shared.clone(), o, tray: None, pop: None });
         st.o = o;
         if o.clock {
@@ -756,10 +826,28 @@ pub fn sync(shared: &Arc<Shared>, on: bool, o: Opts) {
             }
         }
     });
-    if on {
-        scan_apps();
-        refresh_recent();
-    }
+    scan_apps();
+    refresh_recent();
+}
+
+pub fn recover() {
+    S.with(|s| {
+        let Ok(mut s) = s.try_borrow_mut() else { return };
+        let Some(st) = s.as_mut() else { return };
+        let (o, shared) = (st.o, st.shared.clone());
+        if let Some(t) = st.tray.as_mut() {
+            if t.gfx.recover() {
+                t.draw(&shared, &o, true);
+            }
+        }
+        if let Some(p) = st.pop.as_mut() {
+            if p.gfx.recover() {
+                p.bitmaps.clear();
+                p.art = None;
+                p.draw(&o, &shared);
+            }
+        }
+    });
 }
 
 pub fn toggle(kind: Kind, anchor: RECT) {
@@ -1041,7 +1129,7 @@ impl Tray {
         self.st_wifi = shared.quick.lock().unwrap().wifi;
         self.st_net = crate::sysmon::net_kind();
         self.st_bat = crate::platform::battery();
-        self.st_vol = self.vol.get();
+        self.st_vol = crate::audio::known_level().or_else(|| self.vol.get());
         self.st_unread = {
             let seen = *shared.winnotif_seen.lock().unwrap();
             shared.winnotif.lock().unwrap().list.iter().filter(|n| n.time > seen).count()
@@ -1155,6 +1243,7 @@ impl Pop {
             down: None,
             slider: None,
             query: String::new(),
+            found: None,
             qall: false,
             caret_on: true,
             home: Vec::new(),
@@ -1197,6 +1286,7 @@ impl Pop {
         self.kind = kind;
         self.anchor = anchor;
         self.query.clear();
+        self.found = None;
         self.qall = false;
         self.sel = 0;
         self.all = false;
@@ -1277,12 +1367,13 @@ impl Pop {
         }
     }
 
-    fn bitmap(&mut self, key: &str) -> Option<ID2D1Bitmap> {
+    /// Dıştaki `None`: simge hâlâ yükleniyor. İçteki `None`: simgesi yok.
+    fn bitmap(&mut self, key: &str) -> Option<Option<ID2D1Bitmap>> {
         if !self.bitmaps.contains_key(key) {
-            let b = icon_px(key).and_then(|(w, h, px)| self.gfx.make_bitmap(w, h, &px));
+            let b = icon_px(key)?.and_then(|(w, h, px)| self.gfx.make_bitmap(w, h, &px));
             self.bitmaps.insert(key.to_string(), b);
         }
-        self.bitmaps.get(key).cloned().flatten()
+        self.bitmaps.get(key).cloned()
     }
 
     fn hov(&self, r: Rect) -> bool {
@@ -1333,24 +1424,52 @@ impl Pop {
         if self.query.is_empty() {
             return apps;
         }
-        let q = fold(&self.query);
-        let mut v: Vec<(u8, AppEntry)> = apps
+        let q = crate::search::fold(self.query.trim());
+        let mut v: Vec<(i32, AppEntry)> = apps
             .into_iter()
             .filter_map(|a| {
-                let n = fold(&a.name);
-                if n.starts_with(&q) {
-                    Some((0, a))
-                } else if n.split([' ', '-', '.']).any(|w| w.starts_with(&q)) {
-                    Some((1, a))
-                } else if n.contains(&q) || a.stem.contains(&q) {
-                    Some((2, a))
-                } else {
-                    None
-                }
+                let s = crate::search::score(&crate::search::fold(&a.name), &q, true).or_else(|| a.stem.contains(&q).then_some(300))?;
+                Some((s + crate::search::picked(&q, &a.id), a))
             })
             .collect();
-        v.sort_by_key(|x| x.0);
-        v.into_iter().map(|x| x.1).take(8).collect()
+        v.sort_by_key(|x| std::cmp::Reverse(x.0));
+        v.into_iter().map(|x| x.1).take(6).collect()
+    }
+
+    /// Komutlar, uygulamalar, ayarlar ve dosyalar tek listede; sonda web araması.
+    fn results(&mut self, shared: &Arc<Shared>) -> Vec<Found> {
+        use crate::search::EntryKind as K;
+        if let Some((q, v)) = &self.found {
+            if *q == self.query {
+                return v.clone();
+            }
+        }
+        const MAX: usize = 9;
+        let mut out: Vec<Found> = Vec::new();
+        let mut rest: Vec<Found> = Vec::new();
+        for e in crate::search::query(&shared.search.lock().unwrap(), &self.query) {
+            let detail = crate::i18n::trs(&e.detail);
+            match e.kind {
+                K::Cmd if e.key == crate::search::PARTIAL => rest.push(Found { act: Act::Cmd(e.target), name: e.name, detail, icon: Err('\u{E756}') }),
+                K::Cmd => out.push(Found { act: Act::Cmd(e.target), name: e.name, detail, icon: Err('\u{E756}') }),
+                K::Calc => out.push(Found { act: Act::Copy(e.target), name: e.name, detail: crate::i18n::trs("Enter: kopyala"), icon: Err('\u{E8EF}') }),
+                K::Web if !e.target.starts_with("https://www.google.com/search?q=") => out.push(Found { act: Act::Url(e.target), name: e.name, detail, icon: Err('\u{E774}') }),
+                K::Setting => rest.push(Found { act: Act::Url(e.target), name: crate::i18n::trs(&e.name), detail, icon: Err('\u{E713}') }),
+                K::File | K::Folder => {
+                    let dir = e.detail.rsplit('\\').next().unwrap_or("").to_string();
+                    rest.push(Found { icon: Ok(e.target.clone()), act: Act::File(e.target), name: e.name, detail: dir })
+                }
+                _ => {}
+            }
+        }
+        for a in self.apps_filtered() {
+            out.push(Found { icon: Ok(a.id.clone()), act: Act::App(a.id), name: a.name, detail: crate::i18n::trs("Uygulama") });
+        }
+        out.extend(rest);
+        out.truncate(MAX - 1);
+        out.push(Found { act: Act::Web, name: crate::i18n::trs(&format!("\"{}\" için web'de ara", self.query)), detail: String::new(), icon: Err('\u{E774}') });
+        self.found = Some((self.query.clone(), out.clone()));
+        out
     }
 
     fn pinned(&self, shared: &Arc<Shared>) -> Vec<AppEntry> {
@@ -1407,7 +1526,7 @@ impl Pop {
         let foot = h - 60.0;
         let top = 74.0;
         if !self.query.is_empty() {
-            self.draw_results(o, text, top, foot);
+            self.draw_results(o, text, top, foot, shared);
         } else if self.all {
             self.draw_all(o, text, top, foot);
         } else {
@@ -1496,8 +1615,9 @@ impl Pop {
     fn draw_app_icon(&mut self, key: &str, name: &str, r: Rect, o: &Opts) {
         let full = if key.contains(":\\") || key.starts_with("\\\\") { key.to_string() } else { format!("shell:AppsFolder\\{key}") };
         match self.bitmap(&full) {
-            Some(b) => self.gfx.image_rr(&b, r, 6.0),
-            None => {
+            Some(Some(b)) => self.gfx.image_rr(&b, r, 6.0),
+            None => self.gfx.fill_rr(r, 8.0, rgba(if o.dark { [1.0; 3] } else { [0.08; 3] }, 0.06)),
+            Some(None) => {
                 self.gfx.fill_rr(r, 8.0, rgba(o.accent, 0.85));
                 let l: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
                 self.gfx.text(&l, r, 13.0, 700, rgba([1.0; 3], 1.0), Align::Center);
@@ -1550,35 +1670,30 @@ impl Pop {
         }
     }
 
-    fn draw_results(&mut self, o: &Opts, text: [f32; 3], top: f32, foot: f32) {
+    fn draw_results(&mut self, o: &Opts, text: [f32; 3], top: f32, foot: f32, shared: &Arc<Shared>) {
         let (w, _) = self.size;
-        let res = self.apps_filtered();
+        let res = self.results(shared);
         self.section_title("En iyi eşleşmeler", top, text);
         let mut y = top + 32.0;
-        let n = res.len() + 1;
-        self.sel = self.sel.min(n - 1);
-        for (i, a) in res.iter().enumerate() {
-            if y + 44.0 > foot {
-                break;
-            }
+        self.sel = self.sel.min(res.len() - 1);
+        for (i, a) in res.into_iter().enumerate() {
             let r = rect(20.0, y, w - 40.0, 44.0);
             if i == self.sel || self.hov(r) {
                 self.gfx.fill_rr(r, 10.0, rgba(if i == self.sel { o.accent } else { text }, if i == self.sel { 0.22 } else { 0.08 }));
             }
-            self.draw_app_icon(&a.id, &a.name, rect(32.0, y + 8.0, 28.0, 28.0), o);
-            self.gfx.text_raw(&a.name, rect(72.0, y, w - 200.0, 44.0), 13.0, 550, rgba(text, 0.95), Align::Left);
-            self.gfx.text("Uygulama", rect(w - 140.0, y, 104.0, 44.0), 11.0, 400, rgba(text, 0.45), Align::Right);
-            self.hits.push((r, Act::App(a.id.clone())));
+            let ir = rect(32.0, y + 8.0, 28.0, 28.0);
+            match &a.icon {
+                Ok(key) => self.draw_app_icon(key, &a.name, ir, o),
+                Err(c) => self.gfx.icon(*c, ir, 16.0, rgba(text, 0.8)),
+            }
+            self.gfx.text_raw(&a.name, rect(72.0, y, w - 240.0, 44.0), 13.0, 550, rgba(text, 0.95), Align::Left);
+            self.gfx.text_raw(&a.detail, rect(w - 164.0, y, 128.0, 44.0), 11.0, 400, rgba(text, 0.45), Align::Right);
+            self.hits.push((r, a.act));
             y += 46.0;
+            if y + 44.0 > foot {
+                break;
+            }
         }
-        let r = rect(20.0, y, w - 40.0, 44.0);
-        let i = res.len();
-        if i == self.sel || self.hov(r) {
-            self.gfx.fill_rr(r, 10.0, rgba(if i == self.sel { o.accent } else { text }, if i == self.sel { 0.22 } else { 0.08 }));
-        }
-        self.gfx.icon('\u{E774}', rect(32.0, y + 8.0, 28.0, 28.0), 16.0, rgba(text, 0.8));
-        self.gfx.text(&format!("\"{}\" için web'de ara", self.query), rect(72.0, y, w - 120.0, 44.0), 13.0, 500, rgba(text, 0.9), Align::Left);
-        self.hits.push((r, Act::Web));
     }
 
     fn draw_tray(&mut self, o: &Opts, text: [f32; 3]) {
@@ -1908,11 +2023,27 @@ impl Pop {
 
     fn run(&mut self, a: Act, _o: &Opts, _shared: &Arc<Shared>) {
         match a {
+            Act::Url(u) => {
+                crate::search::remember(&self.query, &u);
+                self.hide();
+                shell_open(&u);
+            }
+            Act::Copy(s) => {
+                self.hide();
+                crate::clip::set_text(&s);
+            }
+            Act::Cmd(c) => {
+                self.hide();
+                crate::search::QUEUE.lock().unwrap().push(c);
+                post_main(9, 0);
+            }
             Act::App(id) => {
+                crate::search::remember(&self.query, &id);
                 self.hide();
                 shell_open(&format!("shell:AppsFolder\\{id}"));
             }
             Act::File(p) => {
+                crate::search::remember(&self.query, &p);
                 self.hide();
                 shell_open(&p);
             }
@@ -2198,7 +2329,9 @@ impl Pop {
                     }
                     _ => {}
                 }
-                self.draw(o, shared);
+                // Hızlı yazılan harfler tek karede toplanır.
+                self.dirty = true;
+                request_anim();
                 Some(LRESULT(0))
             }
             WM_KEYDOWN => {
@@ -2219,11 +2352,8 @@ impl Pop {
                     VK_DOWN => self.sel += 1,
                     VK_UP => self.sel = self.sel.saturating_sub(1),
                     VK_RETURN if !self.query.is_empty() => {
-                        let res = self.apps_filtered();
-                        let a = match res.get(self.sel) {
-                            Some(x) => Act::App(x.id.clone()),
-                            None => Act::Web,
-                        };
+                        let res = self.results(shared);
+                        let a = res.get(self.sel).map(|f| f.act.clone()).unwrap_or(Act::Web);
                         self.run(a, o, shared);
                         return Some(LRESULT(0));
                     }
@@ -2244,7 +2374,13 @@ impl Pop {
                 self.draw(o, shared);
                 Some(LRESULT(0))
             }
+            WM_APP_ICON => {
+                self.dirty = true;
+                request_anim();
+                Some(LRESULT(0))
+            }
             WM_APP_APPS => {
+                self.found = None;
                 if let Some(r) = RECENT.lock().unwrap().clone() {
                     self.recent = r;
                 }

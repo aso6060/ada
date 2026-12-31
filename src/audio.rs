@@ -1,6 +1,7 @@
 #![allow(non_snake_case)]
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::Endpoints::*;
@@ -231,6 +232,21 @@ pub fn set_default_output(id: &str) -> bool {
     }
 }
 
+/// İzlenen çıkışın son düzeyi: binde cinsinden ses, 0x10000 = sessiz.
+static LEVEL: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn keep_level(v: f32, muted: bool) {
+    LEVEL.store((v.clamp(0.0, 1.0) * 1000.0).round() as u32 | (muted as u32) << 16, Ordering::Release);
+}
+
+/// Ses düzeyi, sistemi sormadan. İzleme kurulamadıysa `None`.
+pub fn known_level() -> Option<(f32, bool)> {
+    match LEVEL.load(Ordering::Acquire) {
+        u32::MAX => None,
+        v => Some(((v & 0xffff) as f32 / 1000.0, v >> 16 != 0)),
+    }
+}
+
 #[windows::core::implement(IAudioEndpointVolumeCallback)]
 struct VolWatch(isize);
 
@@ -238,6 +254,7 @@ impl IAudioEndpointVolumeCallback_Impl for VolWatch_Impl {
     fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
         unsafe {
             if let Some(d) = data.as_ref() {
+                keep_level(d.fMasterVolume, d.bMuted.as_bool());
                 let level = (d.fMasterVolume * 1000.0).round() as usize;
                 let _ = PostMessageW(HWND(self.0 as _), WM_APP_VOL, WPARAM(level), LPARAM(d.bMuted.as_bool() as isize));
             }
@@ -256,7 +273,52 @@ thread_local! {
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
 }
 
+/// Çıkış aygıtı değişince Windows haber verir; böylece her saniye sorulmaz.
+#[windows::core::implement(IMMNotificationClient)]
+struct DevWatch;
+
+static DEV_CHANGED: AtomicBool = AtomicBool::new(true);
+
+impl IMMNotificationClient_Impl for DevWatch_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        DEV_CHANGED.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
+        DEV_CHANGED.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Haber alınıyorsa `true`; kayıt süreç boyunca yaşar.
+fn hears_devices() -> bool {
+    thread_local!(static ON: bool = (|| unsafe {
+        let en = enumerator()?;
+        let cb: IMMNotificationClient = DevWatch.into();
+        en.RegisterEndpointNotificationCallback(&cb).ok()?;
+        std::mem::forget((en, cb));
+        Some(())
+    })().is_some());
+    ON.with(|o| *o)
+}
+
+/// Saniyede bir çağrılır.
 pub fn watch_volume(hwnd: HWND) {
+    thread_local!(static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    let n = CALLS.with(|c| c.replace(c.get().wrapping_add(1)));
+    // Ses hizmeti yeniden başlarsa haber kesilir; o yüzden ara sıra yine de bakılır.
+    if hears_devices() && !DEV_CHANGED.swap(false, Ordering::AcqRel) && !n.is_multiple_of(30) {
+        return;
+    }
     let cur = default_output_id().unwrap_or_default();
     let same = WATCH.with(|w| w.borrow().as_ref().map(|w| w.dev == cur).unwrap_or(false));
     if same {
@@ -268,12 +330,16 @@ pub fn watch_volume(hwnd: HWND) {
                 let _ = old.ep.UnregisterControlChangeNotify(&old.cb);
             }
         }
+        LEVEL.store(u32::MAX, Ordering::Release);
         unsafe {
             let Some(en) = enumerator() else { return };
             let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eConsole) else { return };
             let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else { return };
             let cb: IAudioEndpointVolumeCallback = VolWatch(hwnd.0 as isize).into();
             if ep.RegisterControlChangeNotify(&cb).is_ok() {
+                if let (Ok(v), Ok(m)) = (ep.GetMasterVolumeLevelScalar(), ep.GetMute()) {
+                    keep_level(v, m.as_bool());
+                }
                 *w.borrow_mut() = Some(Watch { ep, cb, dev: cur });
             }
         }

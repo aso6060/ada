@@ -276,6 +276,30 @@ pub fn nav(delta: i32) {
     });
 }
 
+pub fn shutdown() {
+    if let Some(v) = PV.with(|pv| pv.try_borrow_mut().ok().and_then(|mut pv| pv.take())) {
+        let h = v.hwnd;
+        drop(v);
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+pub fn recover() {
+    PV.with(|pv| {
+        let Ok(mut pv) = pv.try_borrow_mut() else { return };
+        if let Some(v) = pv.as_mut() {
+            if v.gfx.recover() {
+                v.content = Content::Info(String::new());
+                if OPEN.load(Ordering::Acquire) && !v.files.is_empty() {
+                    v.refresh();
+                }
+            }
+        }
+    });
+}
+
 pub fn close() {
     OPEN.store(false, Ordering::Release);
     PV.with(|pv| {

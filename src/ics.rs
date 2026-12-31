@@ -168,7 +168,7 @@ pub fn run(shared: Arc<Shared>) {
         if !url.is_empty() {
             let url = if let Some(r) = url.strip_prefix("webcal://") { format!("https://{r}") } else { url };
             let today = Local::now().date_naive();
-            let res = ureq::get(&url).timeout(Duration::from_secs(20)).call().map_err(|e| e.to_string()).and_then(|r| r.into_string().map_err(|e| e.to_string()));
+            let res = crate::net::get(&url).timeout(Duration::from_secs(20)).call().map_err(|e| e.to_string()).and_then(|r| r.into_string().map_err(|e| e.to_string()));
             let mut c = shared.calendar.lock().unwrap();
             match res {
                 Ok(t) if t.contains("BEGIN:VCALENDAR") => {

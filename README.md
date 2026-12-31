@@ -7,6 +7,8 @@
 - **Ada:** Müzik, hava durumu, skorlar, ajanda, notlar ve pano geçmişi ekranın üstünde. / Music, weather, scores, agenda, notes and clipboard history at the top of the screen.
 - **Dock:** Görev çubuğunun yerine geçer; Başlat menüsü, arama, ses ve Wi-Fi. / Replaces the taskbar, with Start menu, search, sound and Wi-Fi.
 - **Kutular / Boxes:** Masaüstü simgelerini taşınabilir, katlanabilir kutularda toplar. / Keeps desktop icons in boxes you can move and collapse.
+- **Pencereler ve pano / Windows and clipboard:** Alt+Tab'da canlı önizleme, Win+V'de aranabilir pano. / Live previews on Alt+Tab, a searchable clipboard on Win+V.
+- **Güvenli / Safe:** Ada çökse ya da kapatılsa bile görev çubuğu ve simgeler geri gelir. / The taskbar and icons come back even if Ada crashes or is ended.
 
 <table>
 <tr><td width="50%" valign="top"><img src="resources/gorseller/medya.webp" alt="Medya / Media"><br><b>Medya / Media</b><br>Çalan şarkıyı gör, durdur, değiştir. / See, pause and skip what is playing.</td><td width="50%" valign="top"><img src="resources/gorseller/spor.webp" alt="Spor / Sports"><br><b>Spor / Sports</b><br>Takımının maçları ve skorları. / Your team's fixtures and scores.</td></tr>

@@ -1,4 +1,7 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -11,6 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
 
 pub type Rect = D2D_RECT_F;
 pub type Color = D2D1_COLOR_F;
@@ -56,14 +60,20 @@ pub const FONT: &str = "Segoe UI Variable Text";
 pub const ICONS: &str = "Segoe Fluent Icons";
 
 pub struct Gfx {
+    hwnd: HWND,
+    device: ID3D11Device,
+    lost: bool,
+    fails: u8,
+    retry_at: Option<Instant>,
+    born: Instant,
     pub swapchain: IDXGISwapChain2,
     pub frame_wait: HANDLE,
     pub dc: ID2D1DeviceContext,
     pub factory: ID2D1Factory1,
     dwrite: IDWriteFactory,
-    _dcomp: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    dcomp: IDCompositionDevice,
+    target: Option<IDCompositionTarget>,
+    visual: IDCompositionVisual,
     brush: ID2D1SolidColorBrush,
     round_stroke: Option<ID2D1StrokeStyle>,
     formats: HashMap<(u32, u32, Align, Kind), IDWriteTextFormat>,
@@ -78,39 +88,124 @@ pub struct Gfx {
 
 const SC_FLAGS: u32 = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
 
+fn device_lost(c: HRESULT) -> bool {
+    [D2DERR_RECREATE_TARGET, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DRIVER_INTERNAL_ERROR].contains(&c)
+}
+
+/// Bütün pencereler tek ekran kartı aygıtını paylaşır. Her pencere kendi
+/// aygıtını açınca sürücü her biri için ayrı iş parçacıkları ve bellek ayırıyordu.
+#[derive(Clone)]
+struct Dev {
+    device: ID3D11Device,
+    dxgi: IDXGIDevice,
+    dxgi_factory: IDXGIFactory2,
+    factory: ID2D1Factory1,
+    d2d: ID2D1Device,
+    dcomp: IDCompositionDevice,
+    dwrite: IDWriteFactory,
+    wic: Option<IWICImagingFactory>,
+}
+
+// Süreç kapanırken kendiliğinden bırakılırsa sürücü kilitlenebiliyor; bu yüzden
+// yalnızca `shutdown` bırakır.
+thread_local! {
+    static DEV: RefCell<Option<ManuallyDrop<Dev>>> = const { RefCell::new(None) };
+}
+
+impl Dev {
+    fn create() -> Result<Self> {
+        unsafe {
+            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
+            let open = |kind, flags| -> Result<ID3D11Device> {
+                let mut d: Option<ID3D11Device> = None;
+                D3D11CreateDevice(None, kind, HMODULE::default(), flags, Some(&levels), D3D11_SDK_VERSION, Some(&mut d), None, None)?;
+                d.ok_or_else(|| E_FAIL.into())
+            };
+            let device = open(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS)
+                .or_else(|_| open(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT))
+                .or_else(|_| open(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT))?;
+            let dxgi: IDXGIDevice = device.cast()?;
+            let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            // DXGI fabrikası, silinmeyi bekleyen bir yüzey varken bırakılırsa süreci 0x87A ile
+            // kapatıyor. Birer başvuru hiç bırakılmaz; kapanış sırası ne olursa olsun çökmez.
+            std::mem::forget(dxgi_factory.clone());
+            if let Ok(f) = dxgi.GetAdapter().and_then(|a| a.GetParent::<IDXGIFactory>()) {
+                std::mem::forget(f);
+            }
+            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&D2D1_FACTORY_OPTIONS::default()))?;
+            Ok(Self {
+                d2d: factory.CreateDevice(&dxgi)?,
+                dcomp: DCompositionCreateDevice(&dxgi)?,
+                dxgi_factory,
+                dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok(),
+                device,
+                dxgi,
+                factory,
+            })
+        }
+    }
+
+    fn current() -> Result<Self> {
+        DEV.with(|c| {
+            let mut c = c.borrow_mut();
+            if let Some(d) = c.as_ref() {
+                if unsafe { d.device.GetDeviceRemovedReason() }.is_ok() {
+                    return Ok(Dev::clone(d));
+                }
+            }
+            if let Some(old) = c.take() {
+                drop(ManuallyDrop::into_inner(old));
+            }
+            let d = Dev::create()?;
+            *c = Some(ManuallyDrop::new(d.clone()));
+            Ok(d)
+        })
+    }
+}
+
+/// Paylaşılan aygıtı bırakır. Bütün pencereler kapandıktan sonra çağrılmalı.
+pub fn shutdown() {
+    if let Some(d) = DEV.with(|c| c.borrow_mut().take()) {
+        drop(ManuallyDrop::into_inner(d));
+    }
+}
+
+/// Uzun süre boşta kalınca çizim önbelleklerini Windows'a geri verir.
+pub fn trim() {
+    DEV.with(|c| {
+        if let Some(d) = c.borrow().as_ref() {
+            unsafe {
+                d.d2d.ClearResources(0);
+                if let Ok(x) = d.dxgi.cast::<IDXGIDevice3>() {
+                    x.Trim();
+                }
+            }
+        }
+    });
+    unsafe {
+        // HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: 1, Flags: 0 }
+        let info = [1u32, 0u32];
+        let _ = HeapSetInformation(None, HeapOptimizeResources, Some(&info as *const _ as *const _), std::mem::size_of_val(&info));
+    }
+}
+
+// Ekran kartı nesneleri sırayla bırakılmalı: hedef yüzey swapchain'den sonra
+// serbest kalırsa DXGI süreci 0x87A istisnasıyla sonlandırıyor.
+impl Drop for Gfx {
+    fn drop(&mut self) {
+        self.release();
+        unsafe {
+            let _ = CloseHandle(self.frame_wait);
+        }
+    }
+}
+
 impl Gfx {
     pub fn new(hwnd: HWND, px_w: u32, px_h: u32, dpi: f32) -> Result<Self> {
         unsafe {
-            let mut device: Option<ID3D11Device> = None;
-            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
-            let mut created = D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            );
-            if created.is_err() {
-                created = D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_WARP,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    None,
-                );
-            }
-            created?;
-            let device = device.unwrap();
-            let dxgi_device: IDXGIDevice = device.cast()?;
-            let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let dev = Dev::current()?;
+            let Dev { device, dxgi, dxgi_factory, factory, d2d, dcomp, dwrite, wic } = dev;
 
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: px_w,
@@ -125,17 +220,14 @@ impl Gfx {
                 Flags: SC_FLAGS,
                 ..Default::default()
             };
-            let sc1 = dxgi_factory.CreateSwapChainForComposition(&dxgi_device, &desc, None)?;
+            let sc1 = dxgi_factory.CreateSwapChainForComposition(&dxgi, &desc, None)?;
             let swapchain: IDXGISwapChain2 = sc1.cast()?;
             swapchain.SetMaximumFrameLatency(1)?;
             let frame_wait = swapchain.GetFrameLatencyWaitableObject();
 
-            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&D2D1_FACTORY_OPTIONS::default()))?;
-            let d2d_device = factory.CreateDevice(&dxgi_device)?;
-            let dc = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let dc = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
             let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
             let visual = dcomp.CreateVisual()?;
             visual.SetContent(&swapchain)?;
@@ -145,22 +237,27 @@ impl Gfx {
             let brush = dc.CreateSolidColorBrush(&Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
             let rprops = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() };
             let round_stroke = { let f: &ID2D1Factory = &factory; f }.CreateStrokeStyle(&rprops, None).ok();
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
             let mut g = Self {
+                hwnd,
+                device,
+                lost: false,
+                fails: 0,
+                retry_at: None,
+                born: Instant::now(),
                 swapchain,
                 frame_wait,
                 dc,
                 factory,
                 dwrite,
-                _dcomp: dcomp,
-                _target: target,
-                _visual: visual,
+                dcomp,
+                target: Some(target),
+                visual,
                 brush,
                 round_stroke,
                 formats: HashMap::new(),
                 widths: HashMap::with_capacity(256),
-                wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok(),
+                wic,
                 px_w,
                 px_h,
                 dpi,
@@ -170,6 +267,46 @@ impl Gfx {
             g.bind_target()?;
             Ok(g)
         }
+    }
+
+    fn release(&mut self) {
+        unsafe {
+            self.dc.SetTarget(None);
+            if let Some(t) = self.target.take() {
+                let _ = self.visual.SetContent(None);
+                let _ = t.SetRoot(None);
+                drop(t);
+                let _ = self.dcomp.Commit();
+            }
+            if let Ok(ctx) = self.device.GetImmediateContext() {
+                ctx.ClearState();
+                ctx.Flush();
+            }
+        }
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost || unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
+
+    /// Ekran kartı sıfırlandıysa her şeyi yeniden kurar. `true` dönerse eski
+    /// bitmap'ler geçersizdir; çağıran onları atıp yeniden çizmelidir.
+    pub fn recover(&mut self) -> bool {
+        if !self.is_lost() || self.retry_at.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
+            return false;
+        }
+        let again = self.born.elapsed() < Duration::from_secs(10);
+        self.lost = true;
+        self.retry_at = Some(Instant::now());
+        self.release();
+        if again {
+            // Aynı aygıtla kurulan pencere hemen yine bozulduysa sorun aygıttadır.
+            shutdown();
+        }
+        let Ok(mut g) = Gfx::new(self.hwnd, self.px_w, self.px_h, self.dpi) else { return false };
+        g.sync = self.sync;
+        *self = g;
+        true
     }
 
     fn bind_target(&mut self) -> Result<()> {
@@ -195,7 +332,11 @@ impl Gfx {
         }
         unsafe {
             self.dc.SetTarget(None);
-            self.swapchain.ResizeBuffers(2, px_w, px_h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(SC_FLAGS as i32))?;
+            if let Err(e) = self.swapchain.ResizeBuffers(2, px_w, px_h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(SC_FLAGS as i32)) {
+                self.lost |= device_lost(e.code());
+                let _ = self.bind_target();
+                return Err(e);
+            }
         }
         self.px_w = px_w;
         self.px_h = px_h;
@@ -212,10 +353,15 @@ impl Gfx {
     }
 
     pub fn end(&mut self) -> Result<()> {
-        unsafe {
-            self.dc.EndDraw(None, None)?;
-            self.swapchain.Present(self.sync, DXGI_PRESENT(0)).ok()
+        let r = unsafe { self.dc.EndDraw(None, None).and_then(|_| self.swapchain.Present(self.sync, DXGI_PRESENT(0)).ok()) };
+        match &r {
+            Ok(_) => self.fails = 0,
+            Err(e) => {
+                self.fails = self.fails.saturating_add(1);
+                self.lost |= device_lost(e.code()) || self.fails >= 3;
+            }
         }
+        r
     }
 
     fn set(&self, c: Color) {
@@ -235,6 +381,16 @@ impl Gfx {
         self.set(c);
         unsafe {
             self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &self.brush, w, None);
+        }
+    }
+
+    /// Yüzeyde saydam delik açar; altındaki canlı pencere görüntüsü oradan görünür.
+    pub fn punch(&self, r: Rect, radius: f32) {
+        unsafe {
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            self.brush.SetColor(&Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 });
+            self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &self.brush);
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
         }
     }
 
@@ -620,4 +776,114 @@ impl Gfx {
 
 fn identity() -> windows::Foundation::Numerics::Matrix3x2 {
     windows::Foundation::Numerics::Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    /// Kapanış çökmesi (0x87A) DXGI fabrikasının son bırakılışında oluyordu.
+    /// Aygıt tümüyle bırakılınca iki fabrikada da bizim dışımızda bir başvuru kalmalı.
+    #[test]
+    fn dxgi_fabrikasi_hic_son_kez_birakilmaz() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let d = Dev::create().unwrap();
+            let own: IUnknown = d.dxgi_factory.cast().unwrap();
+            let parent: IUnknown = d.dxgi.GetAdapter().unwrap().GetParent::<IDXGIFactory>().unwrap().cast().unwrap();
+            drop(d);
+            for f in [own, parent] {
+                let v = Interface::vtable(&f);
+                (v.AddRef)(f.as_raw());
+                let left = (v.Release)(f.as_raw());
+                assert!(left >= 2, "fabrikayı yalnız test tutuyor: {left}");
+            }
+        }
+    }
+
+    fn threads() -> usize {
+        use windows::Win32::System::Diagnostics::ToolHelp::*;
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
+            let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let (mut n, me) = (0, std::process::id());
+            let mut ok = Thread32First(snap, &mut e).is_ok();
+            while ok {
+                n += (e.th32OwnerProcessID == me) as usize;
+                ok = Thread32Next(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+            n
+        }
+    }
+
+    #[test]
+    fn pencereler_tek_aygiti_paylasir() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let mk = || CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), None, WS_POPUP, -6000, -6000, 200, 60, None, None, None, None).unwrap();
+            let before = threads();
+            let mut v: Vec<Gfx> = Vec::new();
+            let mut one = 0;
+            for i in 0..8 {
+                let mut g = Gfx::new(mk(), 200, 60, 96.0).unwrap();
+                g.begin();
+                g.fill_rect(rect(0.0, 0.0, 50.0, 50.0), rgba([1.0, 0.0, 0.0], 1.0));
+                g.end().unwrap();
+                v.push(g);
+                if i == 0 {
+                    one = threads();
+                }
+            }
+            let all = threads();
+            println!("is parcacigi: once {before}, 1 pencere {one}, 8 pencere {all}");
+            assert!(v.windows(2).all(|p| p[0].device == p[1].device));
+            assert!(all <= one + 4, "her pencere yeni iş parçacığı açıyor: {one} -> {all}");
+            let sep: Vec<Dev> = (0..8).map(|_| Dev::create().unwrap()).collect();
+            println!("ayri aygitlarla 8 pencere: {}", threads());
+            drop(sep);
+            // Bir pencere onarılırken ötekiler çizmeye devam etmeli.
+            v[0].lost = true;
+            assert!(v[0].recover());
+            for g in v.iter_mut() {
+                g.begin();
+                g.end().unwrap();
+            }
+            trim();
+            v[3].begin();
+            v[3].end().unwrap();
+            let hs: Vec<HWND> = v.iter().map(|g| g.hwnd).collect();
+            drop(v);
+            shutdown();
+            for h in hs {
+                let _ = DestroyWindow(h);
+            }
+        }
+    }
+
+    #[test]
+    fn bozulan_cizim_kendini_onarir() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), None, WS_POPUP, -6000, -6000, 200, 60, None, None, None, None).unwrap();
+            let mut g = Gfx::new(h, 200, 60, 96.0).unwrap();
+            g.begin();
+            g.end().unwrap();
+            assert!(!g.recover());
+            // Eski yüzey dururken aynı pencereye yenisi kurulamaz; recover() önce bırakmalı.
+            assert!(Gfx::new(h, 200, 60, 96.0).is_err());
+            g.dc.SetTarget(None);
+            for _ in 0..3 {
+                g.begin();
+                assert!(g.end().is_err());
+            }
+            assert!(g.is_lost() && g.recover() && !g.is_lost());
+            g.begin();
+            g.end().unwrap();
+            drop(g);
+            shutdown();
+            let _ = DestroyWindow(h);
+        }
+    }
 }

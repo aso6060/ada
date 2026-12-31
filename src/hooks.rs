@@ -71,6 +71,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
         let msg = wp.0 as u32;
         if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
             crate::fences::MARQUEE_SEL.store(false, Ordering::Release);
+            crate::panel::on_mouse_down((*(lp.0 as *const MSLLHOOKSTRUCT)).pt);
         }
         if matches!(msg, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP) && crate::marquee::ENABLED.load(Ordering::Relaxed) {
             crate::marquee::on_mouse(msg, (*(lp.0 as *const MSLLHOOKSTRUCT)).pt);
@@ -113,6 +114,13 @@ unsafe extern "system" fn kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                 post(WM_APP_KEYCAP, vk as usize);
             }
+            return LRESULT(1);
+        }
+    }
+    if code == HC_ACTION as i32 {
+        let info = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if info.dwExtraInfo != crate::preview::MARKER && crate::panel::on_key(down, info.vkCode) {
             return LRESULT(1);
         }
     }
@@ -205,7 +213,7 @@ unsafe extern "system" fn kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
 pub fn start(hwnd: HWND) {
     HWND_MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
     START.call_once(|| {
-        std::thread::spawn(|| unsafe {
+        let _ = std::thread::Builder::new().name("hooks".into()).spawn(|| unsafe {
             let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0);
             let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_proc), None, 0);
             let mut msg = MSG::default();

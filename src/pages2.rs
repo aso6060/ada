@@ -197,82 +197,124 @@ impl App {
 
     fn ai_translate(&mut self, b: Rect) {
         let th = self.th;
-        let st = self.shared.ai.lock().unwrap().clone();
-        let half = (b.right - b.left - 12.0) / 2.0;
-        let mut x = b.left;
-        let mut lang_changed = false;
-        for (code, name) in crate::ai::LANGS.iter() {
-            let w = self.gfx.measure(name, 12.0, 550) + 24.0;
-            if self.button(rect(x, b.top, w, 26.0), name, Btn::Chip(self.cfg.translate_to == *code)) && self.cfg.translate_to != *code {
-                self.cfg.translate_to = code.to_string();
-                self.save_cfg();
-                lang_changed = true;
-            }
-            x += w + 6.0;
+        if self.cfg.translate_from == self.cfg.translate_to {
+            self.cfg.translate_from = "auto".into();
         }
-        let inr = rect(b.left, b.top + 36.0, half, b.bottom - b.top - 80.0);
-        let (submit, _) = self.text_field(ID_TR_IN, inr, "Çevrilecek metin… (Ctrl+Enter)", true, false);
-        let outr = rect(b.left + half + 12.0, b.top + 36.0, half, b.bottom - b.top - 80.0);
+        let half = (b.right - b.left - 12.0) / 2.0;
+        let mid = (b.left + b.right) / 2.0;
+        let rx = b.left + half + 12.0;
+        let card_h = b.bottom - b.top - 80.0;
+        let inr = rect(b.left, b.top + 36.0, half, card_h);
+        let outr = rect(rx, b.top + 36.0, half, card_h);
+
+        let bw = half - 12.0;
+        for (side, x) in [(0u8, b.left), (1u8, b.right - bw)] {
+            let code = if side == 0 { &self.cfg.translate_from } else { &self.cfg.translate_to };
+            let name = crate::ai::lang_name(code);
+            let open = self.tr_pick == Some(side);
+            let r = rect(x, b.top, bw, 28.0);
+            if self.button(r, &name, if open { Btn::Accent } else { Btn::Normal }) {
+                self.tr_pick = if open { None } else { Some(side) };
+                self.set_focus(None);
+            }
+            let col = if open { th.on_acc() } else { th.muted(0.9) };
+            self.gfx.icon(if open { '\u{E70E}' } else { '\u{E70D}' }, rect(r.right - 28.0, r.top, 20.0, 28.0), 9.0, col);
+        }
+
+        let st = self.shared.ai.lock().unwrap().clone();
+        let sw = rect(mid - 15.0, b.top - 1.0, 30.0, 30.0);
+        if self.round_btn(mid, b.top + 14.0, 14.0, '\u{E8AB}', false) {
+            let old_to = std::mem::take(&mut self.cfg.translate_to);
+            self.cfg.translate_to = if self.cfg.translate_from != "auto" {
+                std::mem::take(&mut self.cfg.translate_from)
+            } else if st.tr_src != old_to && crate::ai::LANGS.iter().any(|l| l.0 == st.tr_src) {
+                st.tr_src.clone()
+            } else {
+                (if old_to == "tr" { "en" } else { "tr" }).to_string()
+            };
+            self.cfg.translate_from = old_to;
+            self.save_cfg();
+            self.tr_pick = None;
+            if !st.tr_out.is_empty() {
+                self.edit_mut(ID_TR_IN, true).set(&st.tr_out);
+            }
+        }
+        self.tip(sw, "Dilleri değiştir");
+
+        let mut submit = false;
+        if self.tr_pick == Some(0) {
+            self.lang_picker(inr, 0);
+        } else {
+            submit = self.text_field(ID_TR_IN, inr, "Yaz, anında çevrilsin…", true, false).0;
+        }
+
+        let now = (self.edit_text(ID_TR_IN).trim().to_string(), self.cfg.translate_from.clone(), self.cfg.translate_to.clone());
+        if submit || now != self.tr_last {
+            if now.0.is_empty() || (&now.1, &now.2) != (&self.tr_last.1, &self.tr_last.2) {
+                self.reset_scroll(SC_TR_OUT);
+            }
+            self.tr_last = now.clone();
+            crate::ai::translate(self.shared.clone(), now.0, now.1, now.2, !submit);
+        }
+
         self.soft_card(outr);
-        if st.tr_busy {
-            self.gfx.text("Çevriliyor…", outr, 12.5, 500, th.muted(1.0), Align::Center);
-            self.set_continuous();
+        if self.tr_pick == Some(1) {
+            self.lang_picker(outr, 1);
         } else if st.tr_out.is_empty() {
-            self.gfx.text("Çeviri burada görünecek", outr, 12.5, 400, th.muted(0.8), Align::Center);
+            let msg = if st.tr_busy { "Çevriliyor…" } else { "Çeviri burada görünecek" };
+            self.gfx.text(msg, outr, 12.5, 400, th.muted(0.8), Align::Center);
         } else {
             let sr = inset(outr, 10.0);
             let off = self.begin_scroll(SC_TR_OUT, sr);
             let tw = (sr.right - sr.left - 12.0).max(40.0);
             let h = if let Some(l) = self.gfx.layout(&st.tr_out, tw, 13.0, 400, true) {
                 let lh = self.gfx.layout_height(&l);
-                self.gfx.draw_layout(&l, sr.left + 2.0, sr.top + 2.0 - off, th.text(1.0));
+                self.gfx.draw_layout(&l, sr.left + 2.0, sr.top + 2.0 - off, th.text(if st.tr_busy { 0.7 } else { 1.0 }));
                 lh + 8.0
             } else {
                 0.0
             };
             self.end_scroll(SC_TR_OUT, sr, h);
         }
+
         let by = b.bottom - 36.0;
-        let go = self.button(rect(b.left, by, 108.0, 34.0), "Çevir", Btn::Accent);
-        let clear_r = rect(b.left + 114.0, by, 34.0, 34.0);
+        let clear_r = rect(b.left, by, 34.0, 34.0);
         if self.icon_button(clear_r, '\u{E74D}', Btn::Ghost) {
             self.edit_mut(ID_TR_IN, true).clear();
-            let mut a = self.shared.ai.lock().unwrap();
-            a.tr_out.clear();
-            a.tr_note.clear();
-            a.tr_src.clear();
         }
         self.tip(clear_r, "Temizle");
-        if (go || submit || lang_changed) && !st.tr_busy {
-            let t = self.edit_text(ID_TR_IN).trim().to_string();
-            if !t.is_empty() {
-                self.reset_scroll(SC_TR_OUT);
-                crate::ai::translate(self.shared.clone(), t, self.cfg.translate_to.clone());
-            }
+        self.gfx.text(&st.tr_note, rect(b.left + 42.0, by, half - 42.0, 34.0), 10.5, 500, th.muted(0.95), Align::Left);
+        if !st.tr_out.is_empty() && self.button_icon(rect(rx, by, 106.0, 34.0), Some('\u{E8C8}'), "Kopyala", Btn::Normal) {
+            crate::clip::set_text(&st.tr_out);
+            self.notify_user("Çeviri kopyalandı", "", '\u{E8C8}');
         }
-        if !st.tr_out.is_empty() {
-            if self.button_icon(rect(b.left + half + 12.0, by, 106.0, 34.0), Some('\u{E8C8}'), "Kopyala", Btn::Normal) {
-                crate::clip::set_text(&st.tr_out);
-                self.notify_user("Çeviri kopyalandı", "", '\u{E8C8}');
-            }
-            let sw_r = rect(b.left + half + 124.0, by, 118.0, 34.0);
-            if !st.tr_busy && self.button_icon(sw_r, Some('\u{E8AB}'), "Tersine çevir", Btn::Normal) {
-                let next_in = st.tr_out.clone();
-                let next_to = if !st.tr_src.is_empty() && crate::ai::LANGS.iter().any(|l| l.0 == st.tr_src) {
-                    st.tr_src.clone()
-                } else if self.cfg.translate_to == "tr" {
-                    "en".to_string()
-                } else {
-                    "tr".to_string()
-                };
-                self.cfg.translate_to = next_to.clone();
+    }
+
+    fn lang_picker(&mut self, r: Rect, side: u8) {
+        let mut opts: Vec<&str> = crate::ai::LANGS.iter().map(|l| l.0).collect();
+        if side == 0 {
+            opts.insert(0, "auto");
+        }
+        let gap = 8.0;
+        let w = (r.right - r.left - 24.0 - gap) / 2.0;
+        for (i, code) in opts.into_iter().enumerate() {
+            let x = r.left + 12.0 + (i % 2) as f32 * (w + gap);
+            let y = r.top + 12.0 + (i / 2) as f32 * 40.0;
+            let (from, to) = (&self.cfg.translate_from, &self.cfg.translate_to);
+            let cur = if side == 0 { from == code } else { to == code };
+            if self.button(rect(x, y, w, 32.0), &crate::ai::lang_name(code), Btn::Chip(cur)) {
+                let (from, to) = (&mut self.cfg.translate_from, &mut self.cfg.translate_to);
+                let (this, other) = if side == 0 { (from, to) } else { (to, from) };
+                // Karşı taraftaki dil seçilirse iki dil yer değiştirir.
+                if other == code {
+                    *other = if this == "auto" { (if code == "tr" { "en" } else { "tr" }).to_string() } else { this.clone() };
+                }
+                *this = code.to_string();
                 self.save_cfg();
-                self.edit_mut(ID_TR_IN, true).set(&next_in);
-                self.reset_scroll(SC_TR_OUT);
-                crate::ai::translate(self.shared.clone(), next_in, next_to);
+                self.tr_pick = None;
+                self.set_focus(Some(ID_TR_IN));
             }
         }
-        self.gfx.text(&st.tr_note, rect(b.left + 154.0, by, (half - 154.0).max(40.0), 34.0), 10.5, 500, th.muted(0.95), Align::Left);
     }
 
     pub fn page_clip(&mut self, c: Rect) {
@@ -683,6 +725,7 @@ impl App {
                 EntryKind::Folder => ('\u{E8B7}', (0xF9D44A, 0xD49A0A)),
                 EntryKind::Calc => ('\u{E8EF}', (0x3EE08F, 0x0E9F6E)),
                 EntryKind::Web => ('\u{E774}', (0x4CC9FF, 0x0A86CC)),
+                EntryKind::Cmd => ('\u{E756}', (0xC59BFF, 0x7A3FE0)),
             };
             self.icon_tile(rect(r.left + 6.0, r.top + 5.0, 24.0, 24.0), icon, col, 1.0);
             let name = if matches!(e.kind, EntryKind::Setting | EntryKind::Web) { tr(&e.name) } else { e.name.as_str().into() };
@@ -701,7 +744,16 @@ impl App {
                     crate::clip::set_text(&e.target);
                     self.notify_user("Sonuç kopyalandı", &e.target, '\u{E8C8}');
                 }
-                _ => crate::platform::open(&e.target),
+                EntryKind::Cmd => {
+                    self.edit_mut(ID_SEARCH, false).clear();
+                    self.set_expanded(false);
+                    self.run_command(&e.target);
+                    return;
+                }
+                _ => {
+                    crate::search::remember(&self.edit_text(ID_SEARCH), &e.target);
+                    crate::platform::open(&e.target)
+                }
             }
             self.edit_mut(ID_SEARCH, false).clear();
             self.set_expanded(false);

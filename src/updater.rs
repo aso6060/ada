@@ -11,6 +11,8 @@ pub struct Update {
     pub version: String,
     pub url: String,
     pub sha_url: Option<String>,
+    /// GitHub'ın yüklenen dosya için kendi hesapladığı özet.
+    pub sha: Option<String>,
     pub notes: String,
 }
 
@@ -38,7 +40,7 @@ pub fn newer(remote: &str, local: &str) -> bool {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).user_agent("Ada-Updater").build()
+    crate::net::agent_with(Duration::from_secs(30), "Ada-Updater")
 }
 
 pub fn check(repo: &str) -> Result<Option<Update>, String> {
@@ -71,6 +73,7 @@ pub fn check(repo: &str) -> Result<Option<Update>, String> {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         url: exe["browser_download_url"].as_str().unwrap_or_default().to_string(),
         sha_url: sha,
+        sha: exe["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_lowercase),
         notes: j["body"].as_str().unwrap_or_default().chars().take(400).collect(),
     }))
 }
@@ -136,16 +139,29 @@ pub fn install(shared: Arc<Shared>, up: Update) {
             if data.len() < 100_000 || &data[..2] != b"MZ" {
                 return Err("İndirilen dosya geçersiz".into());
             }
+            let have = sha256_hex(&data);
+            if up.sha.is_some() && have != up.sha {
+                return Err("Doğrulama tutmadı, kurulmadı".into());
+            }
             if let Some(su) = &up.sha_url {
                 let want = agent().get(su).call().ok().and_then(|r| r.into_string().ok()).unwrap_or_default();
                 let want = want.split_whitespace().next().unwrap_or("").to_lowercase();
-                if sha256_hex(&data).as_deref() != Some(want.as_str()) {
+                if have.as_deref() != Some(want.as_str()) {
                     return Err("Doğrulama tutmadı, kurulmadı".into());
                 }
             }
             let new = dir.join("ada.new.exe");
             let old = dir.join("ada.old.exe");
-            std::fs::write(&new, &data).map_err(|_| "Klasöre yazılamadı (yönetici izni gerekebilir)".to_string())?;
+            let put = |p: &PathBuf| {
+                let mut f = std::fs::File::create(p)?;
+                std::io::Write::write_all(&mut f, &data)?;
+                f.sync_all()
+            };
+            put(&new).map_err(|_| "Klasöre yazılamadı (yönetici izni gerekebilir)".to_string())?;
+            if !crate::guard::try_exe(&new, &up.version) {
+                let _ = std::fs::remove_file(&new);
+                return Err("Yeni sürüm bu bilgisayarda açılmadı".into());
+            }
             let _ = std::fs::remove_file(&old);
             std::fs::rename(&exe, &old).map_err(|e| e.to_string())?;
             if let Err(e) = std::fs::rename(&new, &exe) {
@@ -175,11 +191,6 @@ pub fn install(shared: Arc<Shared>, up: Update) {
 }
 
 pub fn on_start() -> Option<String> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(d) = exe.parent() {
-            let _ = std::fs::remove_file(d.join("ada.old.exe"));
-        }
-    }
     let v: String = crate::config::load_json("guncellendi.json");
     if !v.is_empty() {
         let _ = std::fs::remove_file(crate::config::data_dir().join("guncellendi.json"));

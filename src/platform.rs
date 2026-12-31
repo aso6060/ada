@@ -266,6 +266,55 @@ pub fn battery() -> Option<(u8, bool)> {
     }
 }
 
+/// Pil tasarrufu açıksa ya da Windows'ta animasyonlar kapalıysa sürekli hareketler yavaşlar.
+pub fn calm() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use windows::Win32::System::Power::*;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    let v = LAST.load(Relaxed);
+    // En alt bit sonuç, gerisi ölçüm anı; beş saniyede bir yenilenir.
+    if v != 0 && now.saturating_sub(v >> 1) < 5000 {
+        return v & 1 == 1;
+    }
+    let calm = unsafe {
+        let mut s = SYSTEM_POWER_STATUS::default();
+        let saver = GetSystemPowerStatus(&mut s).is_ok() && s.SystemStatusFlag == 1;
+        let mut anim = BOOL(1);
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut anim as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        saver || !anim.as_bool()
+    };
+    LAST.store(now << 1 | calm as u64, Relaxed);
+    calm
+}
+
+static AWAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn awake() -> bool {
+    AWAKE.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// Bilgisayarın uyumasını ve ekranın kapanmasını `secs` saniye engeller; `None` bırakır.
+/// Arayüz iş parçacığından çağrılmalı: Windows isteği iş parçacığına bağlar.
+pub fn stay_awake(secs: Option<u64>) {
+    use windows::Win32::System::Power::*;
+    let until = secs.map(|s| unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } + s * 1000).unwrap_or(0);
+    AWAKE.store(until, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        SetThreadExecutionState(if until == 0 { ES_CONTINUOUS } else { ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED });
+    }
+}
+
+/// Süre dolduysa bırakır ve `true` döner.
+pub fn awake_expired() -> bool {
+    let t = AWAKE.load(std::sync::atomic::Ordering::Relaxed);
+    if t != 0 && unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } >= t {
+        stay_awake(None);
+        return true;
+    }
+    false
+}
+
 pub fn idle_secs() -> f64 {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     unsafe {
