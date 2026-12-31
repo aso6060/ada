@@ -20,6 +20,9 @@ const AMBER: [f32; 3] = [0.95, 0.62, 0.10];
 const T_POLL: usize = 1;
 const T_ANIM: usize = 2;
 const T_THUMB: usize = 3;
+/// Tek seferlik erken yenileme; T_POLL'un aralığını değiştirmemek için ayrı.
+const T_SOON: usize = 4;
+const THUMB_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 pub const WM_APP_DOCKKEY: u32 = WM_APP + 50;
 pub const WM_APP_DOCKSAVE: u32 = WM_APP + 51;
 
@@ -107,6 +110,8 @@ struct Thumb {
     scale: f32,
     hover_card: Option<usize>,
     hover_close: Option<usize>,
+    /// İmlecin dock ve önizleme dışında ilk görüldüğü an.
+    away: Option<std::time::Instant>,
     cards: Vec<ThumbCard>,
 }
 
@@ -935,7 +940,7 @@ extern "system" fn thumb_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 } else {
                                     let _ = InvalidateRect(h, None, false);
                                 }
-                                let _ = SetTimer(HWND(DOCK_HWND.load(Ordering::Relaxed) as _), T_POLL, 180, None);
+                                let _ = SetTimer(HWND(DOCK_HWND.load(Ordering::Relaxed) as _), T_SOON, 180, None);
                                 return;
                             }
                             let target = dk.thumb.as_ref().and_then(|t| t.cards.iter().find(|c| pt_in(&c.card, x, y)).map(|c| c.win));
@@ -1470,15 +1475,22 @@ impl Dock {
     // WM_MOUSELEAVE her zaman gelmez (menü, UAC, ekran kilidi); durumu gerçek imleçle eşitle.
     fn sync_mouse(&mut self) {
         if self.menu || unsafe { GetCapture() } == self.hwnd || self.cursor_inside() {
+            if let Some(t) = self.thumb.as_mut() {
+                t.away = None;
+            }
             return;
         }
         if self.mouse.is_some() || self.dragging.is_some() {
             self.clear_mouse();
         }
-        if self.thumb.is_some() && !self.cursor_in_thumb() {
-            unsafe {
-                let _ = SetTimer(self.hwnd, T_THUMB, 350, None);
-            }
+        // Burada T_THUMB kurulmaz: yoklama (T_POLL) sayacı dolmadan baştan başlatır,
+        // önizleme açık kalırdı.
+        let in_thumb = self.cursor_in_thumb();
+        let Some(t) = self.thumb.as_mut() else { return };
+        if in_thumb {
+            t.away = None;
+        } else if t.away.get_or_insert_with(std::time::Instant::now).elapsed() >= THUMB_GRACE {
+            self.close_thumb();
         }
     }
 
@@ -1760,7 +1772,7 @@ impl Dock {
                 let close = RECT { left: bx + tw - xsz, top: pad / 2, right: bx + tw, bottom: pad / 2 + xsz };
                 cards.push(ThumbCard { id, win: *src, card: RECT { left: bx, top: 0, right: bx + tw, bottom: h }, close, title: title(*src) });
             }
-            self.thumb = Some(Thumb { hwnd: pop, item: i, scale: s, hover_card: None, hover_close: None, cards });
+            self.thumb = Some(Thumb { hwnd: pop, item: i, scale: s, hover_card: None, hover_close: None, away: None, cards });
             let _ = ShowWindow(pop, SW_SHOWNOACTIVATE);
             let _ = InvalidateRect(pop, None, false);
         }
@@ -1969,6 +1981,14 @@ impl Dock {
                     self.decide_shown();
                 }
             }
+            T_SOON => {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, T_SOON);
+                    }
+                    if !self.asleep {
+                        self.refresh();
+                    }
+                }
             T_THUMB => {
                     unsafe {
                         let _ = KillTimer(self.hwnd, T_THUMB);
