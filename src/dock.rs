@@ -22,6 +22,7 @@ const T_ANIM: usize = 2;
 const T_THUMB: usize = 3;
 /// Tek seferlik erken yenileme; T_POLL'un aralığını değiştirmemek için ayrı.
 const T_SOON: usize = 4;
+/// İmleç dock ile önizleme arasındaki boşlukta en çok bu kadar bekleyebilir.
 const THUMB_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 pub const WM_APP_DOCKKEY: u32 = WM_APP + 50;
 pub const WM_APP_DOCKSAVE: u32 = WM_APP + 51;
@@ -982,7 +983,7 @@ extern "system" fn thumb_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                     }
                 });
-                let _ = SetTimer(HWND(DOCK_HWND.load(Ordering::Relaxed) as _), T_THUMB, 350, None);
+                with_dock(|d| d.leave_thumb());
                 LRESULT(0)
             }
             _ => DefWindowProcW(h, msg, wp, lp),
@@ -1483,14 +1484,49 @@ impl Dock {
         if self.mouse.is_some() || self.dragging.is_some() {
             self.clear_mouse();
         }
-        // Burada T_THUMB kurulmaz: yoklama (T_POLL) sayacı dolmadan baştan başlatır,
-        // önizleme açık kalırdı.
-        let in_thumb = self.cursor_in_thumb();
-        let Some(t) = self.thumb.as_mut() else { return };
-        if in_thumb {
+        self.leave_thumb();
+    }
+
+    /// İmleç dock'tan ve önizlemeden çıktıysa önizlemeyi hemen kapatır. Yalnız ikisinin
+    /// arasındaki dar boşlukta kısa süre bekler; yoksa önizlemeye geçilemezdi.
+    fn leave_thumb(&mut self) {
+        let inside = self.cursor_inside() || self.cursor_in_thumb();
+        let gap = self.cursor_in_gap();
+        let Some(t) = self.thumb.as_mut() else {
+            // Bekleyen açılış da iptal: imleç gittikten sonra önizleme açılmasın.
+            if !inside {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, T_THUMB);
+                }
+            }
+            return;
+        };
+        if inside {
             t.away = None;
-        } else if t.away.get_or_insert_with(std::time::Instant::now).elapsed() >= THUMB_GRACE {
+        } else if gap && t.away.get_or_insert_with(std::time::Instant::now).elapsed() < THUMB_GRACE {
+            unsafe {
+                let _ = SetTimer(self.hwnd, T_THUMB, 15, None);
+            }
+        } else {
             self.close_thumb();
+        }
+    }
+
+    fn cursor_in_gap(&self) -> bool {
+        let Some(t) = &self.thumb else { return false };
+        unsafe {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let (mut a, mut d) = (RECT::default(), RECT::default());
+            let _ = GetWindowRect(t.hwnd, &mut a);
+            let _ = GetWindowRect(self.hwnd, &mut d);
+            let g = match self.o.pos {
+                1 => RECT { left: a.left, right: a.right, top: d.bottom, bottom: a.top },
+                2 => RECT { left: d.right, right: a.left, top: a.top, bottom: a.bottom },
+                3 => RECT { left: a.right, right: d.left, top: a.top, bottom: a.bottom },
+                _ => RECT { left: a.left, right: a.right, top: a.bottom, bottom: d.top },
+            };
+            pt_in(&g, p.x, p.y)
         }
     }
 
@@ -1858,7 +1894,7 @@ impl Dock {
                             match hi {
                                 Some(i) if self.items.get(i).map(|x| !x.wins.is_empty()).unwrap_or(false) => self.open_thumb(i),
                                 _ => {
-                                    let _ = SetTimer(self.hwnd, T_THUMB, 350, None);
+                                    let _ = SetTimer(self.hwnd, T_THUMB, 60, None);
                                 }
                             }
                         } else if hi.is_some() && self.dragging.is_none() {
@@ -1873,9 +1909,7 @@ impl Dock {
             }
             WM_MOUSELEAVE => {
                 self.clear_mouse();
-                unsafe {
-                    let _ = SetTimer(self.hwnd, T_THUMB, 350, None);
-                }
+                self.leave_thumb();
             }
             WM_MOUSEWHEEL if self.o.wheel => self.wheel(((wp.0 >> 16) & 0xffff) as i16 as i32),
             WM_MBUTTONUP => {
@@ -1994,6 +2028,10 @@ impl Dock {
                         let _ = KillTimer(self.hwnd, T_THUMB);
                     }
                     if self.cursor_in_thumb() {
+                        return Some(LRESULT(0));
+                    }
+                    if !self.cursor_inside() {
+                        self.leave_thumb();
                         return Some(LRESULT(0));
                     }
                     match self.hover_item {
